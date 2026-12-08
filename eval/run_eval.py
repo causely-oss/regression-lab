@@ -91,7 +91,7 @@ DENY_TOOLS += [f"mcp__causely__{t}" for t in CAUSELY_WRITE_TOOLS]
 # scenario number (or scenario-01-<suffix>) counts.
 LEAK_PATTERNS = {
     "inject": r"\binject",
-    "fault": r"\bfault",
+    "fault": r"\bfault(?!y)",   # not Causely's own "Faulty ..." diagnosis names
     "admin/config": r"admin/config",
     "scenario-0": r"scenario-0(?!1(?![-\w]))|scenario-1\d",
     "latency_ms": r"latency_ms",
