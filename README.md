@@ -154,19 +154,14 @@ All services start at **1 replica**. HPA will scale them up to 10 under CPU load
 - Prometheus — scrapes all 36 services + postgres-exporter + redis-exporter; evaluates alerting rules every 15s
 - Grafana — pre-built dashboard (login: admin / admin)
 
-**Alerting rules** (`environment/alert_rules.yml`, embedded in `k8s/01-configmaps.yaml`):
+**Alerting rules** (`environment/alert_rules.yml`, and the `PrometheusRule` in `k8s/04-observability.yaml`):
 
-| Alert | Scenario | Severity | Condition |
-|-------|----------|----------|-----------|
-| `CheckoutHighErrorRate` | 3, 4 | critical | checkout 5xx > 1% for 30s |
-| `PaymentsAPIHighErrorRate` | 3, 4 | critical | payments-api 5xx > 1% for 30s |
-| `PaymentsDBQueryLatencyHigh` | 3, 4 | critical | DB query p95 > 500ms for 30s |
-| `RecommendationServiceLatencyHigh` | 5, 6, 7 | critical | recommendation-service p95 > 500ms for 30s |
-| `ReviewServiceLatencyHigh` | 5, 6, 7 | warning | review-service p95 > 500ms for 30s |
-| `CatalogServiceLatencyHigh` | 5, 6, 7 | warning | catalog-service p95 > 500ms for 30s |
-| `FrontendCatalogLatencyHigh` | 5, 6, 7 | critical | frontend p95 > 1s for 30s |
-| `ServiceHighErrorRate` | all | warning | any service 5xx > 1% for 30s |
-| `ServiceHighLatencyP95` | all | warning | any service p95 > 500ms for 30s |
+| Alert | Severity | Condition |
+|-------|----------|-----------|
+| `ServiceHighErrorRate` | warning | any service 5xx > 1% for 30s |
+| `ServiceHighLatencyP95` | warning | any service p95 > 500ms for 30s |
+
+Only generic, per-service rules exist on purpose: a rule named after a specific service or database is a diagnosis hint for the agent under test.
 
 Rules are evaluated by Prometheus; no Alertmanager is configured, so alerts are visible in the Prometheus `/alerts` UI and queryable via `ALERTS{}` metric. The `for: 30s` pending period fits within the 60-second `FAULT_SETTLE_SECONDS` wait the eval runner uses after fault injection.
 
@@ -328,7 +323,7 @@ And use `http://localhost:8080` as the frontend URL for the load generator.
 
 ### Grafana dashboard
 
-Navigate to **Dashboards → Scenario 01 — Full Platform (36 services)** (login: admin / admin).
+Navigate to **Dashboards → Platform Overview (36 services)** (login: admin / admin).
 
 The dashboard has 10 sections with 34 panels:
 
@@ -337,7 +332,7 @@ The dashboard has 10 sections with 34 panels:
 | Platform Health | Checkout success rate, platform error rate, payments-api p95, DB query duration, DB connections, Redis memory |
 | Request Rate — All Services | Single timeseries showing req/s for all 36 services |
 | Error Rates by Flow | Checkout pipeline error %, search/catalog/auth error % |
-| Latency p95 by Flow | Checkout flow p95, deep call chain p95 (catalog→review→rec→analytics→reporting) |
+| Latency p95 by Flow | Checkout flow p95, catalog flow p95 |
 | Auth · Search · Orders | Auth, search, and order pipeline request rates |
 | Billing · Streaming · Support | Billing flow, streaming flow, support services request rates |
 | Database · Redis · Infra | DB query duration, connections, Redis stats |
@@ -573,76 +568,39 @@ kubectl delete namespace scenario-01
 
 ---
 
-## MCP Eval — Grafana vs Grafana + Causely
+## MCP Eval — same agent with and without Causely
 
-Benchmarks Claude's diagnostic accuracy, latency, token usage, and tool calls with and without the Causely MCP, using two fault scenarios and two healthy-baseline prompts.
+`eval/run_eval.py` runs the same on-call agent in two arms against the same injected fault, started at the same moment with the identical prompt:
 
-### Prerequisites
+| Arm | MCP servers (`--strict-mcp-config`, nothing else loads) |
+|-----|------------------------------------------------------|
+| A | Grafana MCP (`eval/mcp/arm-a.json`) + Kubernetes MCP with a read-only identity |
+| B | the same two + Causely MCP (`eval/mcp/arm-b.json`); optional Causely skill via `--causely-skill` |
 
-**1. Port-forwards running:**
-```bash
-kubectl port-forward -n scenario-01 svc/prometheus 9090:9090 &
-kubectl port-forward -n scenario-01 svc/grafana    3000:3000 &
-```
+The agent has **no built-in tools** (no Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch), no user/project settings, and runs from an empty temp directory, so it can only see the platform through those MCP servers. Its Kubernetes identity (`k8s/agent/rbac.yaml`) can get/list/watch workloads, pods, logs and events in `scenario-01`; it has no exec, port-forward, proxy, Secrets or ConfigMaps. The runtime config endpoint on every service answers only loopback, so the inject scripts (which exec into the pod) keep working while an agent gets a 404.
 
-**2. Causely MCP authenticated** (required for condition B):
-Open a Claude Code session and run `/mcp`, select **claude.ai Causely**, complete the OAuth flow.
+Faults, prompts and ground truth live in `eval/prompts.yaml`: 9 runtime toggles, 3 code/config regressions (deployed from their neutral branches by `eval/regression.sh`) and 2 healthy controls. Prompts describe only the user-facing symptom.
 
-**3. Load generation running:**
-```bash
-kubectl apply -f k8s/04-loadgen.yaml
-```
-
-### Conditions
-
-| Condition | Tools available |
-|-----------|----------------|
-| A | Local Grafana MCP only (`mcp__grafana__*`) |
-| B | Local Grafana MCP + Causely MCP (`mcp__claude_ai_Causely__*`) |
-
-### Running the eval
+Per (fault, rep) the harness restores everything, waits for all pods Ready and no firing alerts, injects, waits `--start-delay-min` (default 15), snapshots Causely's active diagnoses (read-only), runs both arms, restores and confirms, grades each report blind (a separate model call that sees only the ground truth and the report's Root cause and Fix), scans every tool result for leak strings, and appends one row per arm to `eval/results/ledger_<run>.jsonl`.
 
 ```bash
-# Full run — all 7 prompts × 2 conditions (~60–90 min including fault injection waits)
-python eval/run_eval.py
-
-# Subset — run specific conditions or prompts
-python eval/run_eval.py --conditions A          # Grafana only
-python eval/run_eval.py --conditions B          # Causely only
-python eval/run_eval.py --prompts 3,4           # DB latency scenario only
-python eval/run_eval.py --conditions A --prompts 1,2  # healthy baseline, condition A
-
-# Preview prompts without calling the API
+# prompts and commands only
 python eval/run_eval.py --dry-run
+
+# kind example (Grafana/Prometheus port-forwarded from the lgtm pod)
+kubectl -n lgtm port-forward svc/lgtm 3000:3000 9090:9090 &
+GRAFANA_USERNAME=admin GRAFANA_PASSWORD=admin \
+python eval/run_eval.py --kube-context kind-rca-main --kind-cluster rca-main \
+  --faults toggle-db-latency,regression-billing-timeout --reps 3 --model claude-sonnet-5-5
+
+python eval/report.py eval/results/ledger_<run>.jsonl
 ```
 
-Results are written to `eval/results/run_<timestamp>.jsonl`.
+Flags: `--model`, `--start-delay-min`, `--max-turns` (same cap for both arms), `--reps`, `--faults`, `--arms`, `--causely-skill`. Arm B authenticates with `CAUSELY_MCP_CLIENT_BASIC` (base64 `client_id:secret`) if set, otherwise through `mcp-remote` with a cached OAuth login.
 
-### Scoring and report
+### kind
 
-```bash
-# Score responses interactively (0 = wrong, 1 = partial, 2 = correct), then print table
-python eval/report.py eval/results/run_<id>.jsonl --score
-
-# Print table for an already-scored file
-python eval/report.py eval/results/run_<id>.jsonl
-```
-
-The report shows per-prompt accuracy, latency, token count, and tool call count side-by-side for A vs B, plus aggregate deltas.
-
-### Prompts
-
-| # | State | Fault | Question |
-|---|-------|-------|---------|
-| 1 | Healthy | — | Platform health summary |
-| 2 | Healthy | — | Highest p95 latency service |
-| 3 | Fault | DB latency | "What is causing checkout failures?" |
-| 4 | Fault | DB latency | "payments-api errors have spiked. Identify the root cause." |
-| 5 | Fault | Deep chain | "The product catalog pages are loading very slowly." |
-| 6 | Fault | Deep chain | "I see elevated latency across multiple catalog services. What's the origin?" |
-| 7 | Fault | Deep chain | "Frontend /catalog p95 is over 1 second. Walk me through the call chain." |
-
-Fault injection and restore are handled automatically by the runner between prompts.
+`k8s/kind/build-load.sh` builds every image from the checkout (tag `build-<sha>`) and loads it into kind; `k8s/kind/deploy.sh` applies the stack with those images, sends traces/metrics/logs to a `grafana/otel-lgtm` pod in namespace `lgtm` and to the Causely mediator in namespace `causely`, and applies the agent RBAC.
 
 ---
 

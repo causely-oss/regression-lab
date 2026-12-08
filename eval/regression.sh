@@ -47,6 +47,8 @@ deploy)
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     git -C "$ROOT" archive "$ref" "environment/services/$svc" | tar -x -C "$tmp"
     python3 "$ROOT/k8s/patch-admin-loopback.py" "$tmp/environment/services" >/dev/null
+    # neutral branches predate the Go 1.26 builder bump (unpinned deps need it)
+    sed -i.bak 's/golang:1\.25-alpine/golang:1.26-alpine/' "$tmp/environment/services/$svc/Dockerfile"
     if [ -n "${KIND_CLUSTER:-}" ]; then
       img="${IMAGE_REPO:-regression-lab}/$svc:build-$sha"
       docker build -q -t "$img" "$tmp/environment/services/$svc" >/dev/null

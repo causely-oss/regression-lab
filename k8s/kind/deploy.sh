@@ -17,11 +17,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CTX="${KUBE_CONTEXT:?set KUBE_CONTEXT}"
 TAG="${TAG:-build-$(git -C "$ROOT" rev-parse --short=12 HEAD)}"
 REPO="${IMAGE_REPO:-regression-lab}"
-KEXP_IMAGE="${KAFKA_EXPORTER_IMAGE:-danielqsj/kafka-exporter:latest}"
+KEXP_IMAGE="${KAFKA_EXPORTER_IMAGE:-kafka-exporter:kind}"
 k() { kubectl --context "$CTX" "$@"; }
 
 if [ -n "${KIND_CLUSTER:-}" ]; then
-  docker image inspect "$KEXP_IMAGE" >/dev/null 2>&1 || docker pull -q "$KEXP_IMAGE"
+  # kind load cannot import multi-platform images; flatten to a single-arch one.
+  if ! docker image inspect "$KEXP_IMAGE" >/dev/null 2>&1; then
+    echo "FROM danielqsj/kafka-exporter:latest" | docker buildx build --provenance=false --load -t "$KEXP_IMAGE" - >/dev/null
+  fi
   kind load docker-image "$KEXP_IMAGE" --name "$KIND_CLUSTER" >/dev/null
 fi
 
