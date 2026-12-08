@@ -817,7 +817,7 @@
     },
     {
       "id": 15,
-      "title": "p95 Latency \u2014 Deep Chain: Catalog\u2192Review\u2192Rec\u2192Analytics\u2192Reporting (ms)",
+      "title": "p95 Latency \u2014 Catalog Flow (ms)",
       "type": "timeseries",
       "datasource": "Prometheus",
       "gridPos": {
@@ -1934,8 +1934,7 @@
   "refresh": "10s",
   "schemaVersion": 38,
   "tags": [
-    "oncall-eval",
-    "scenario-01"
+    "platform"
   ],
   "time": {
     "from": "now-30m",
@@ -1943,7 +1942,7 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "Scenario 01 \u2014 Full Platform (36 services)",
-  "uid": "scenario-01-checkout",
+  "title": "Platform Overview (36 services)",
+  "uid": "platform-overview",
   "version": 2
 }

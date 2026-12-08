@@ -7,12 +7,12 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: grafana-dashboard-scenario-01
+  name: grafana-dashboard-platform
   namespace: monitoring
   labels:
     grafana_dashboard: "1"
 data:
-  scenario-01.json: |
+  platform-overview.json: |
     {
       "__inputs": [],
       "__requires": [],
@@ -832,7 +832,7 @@ data:
         },
         {
           "id": 15,
-          "title": "p95 Latency \u2014 Deep Chain: Catalog\u2192Review\u2192Rec\u2192Analytics\u2192Reporting (ms)",
+          "title": "p95 Latency \u2014 Catalog Flow (ms)",
           "type": "timeseries",
           "datasource": "Prometheus",
           "gridPos": {
@@ -1949,8 +1949,7 @@ data:
       "refresh": "10s",
       "schemaVersion": 38,
       "tags": [
-        "oncall-eval",
-        "scenario-01"
+        "platform"
       ],
       "time": {
         "from": "now-30m",
@@ -1958,8 +1957,8 @@ data:
       },
       "timepicker": {},
       "timezone": "browser",
-      "title": "Scenario 01 \u2014 Full Platform (36 services)",
-      "uid": "scenario-01-checkout",
+      "title": "Platform Overview (36 services)",
+      "uid": "platform-overview",
       "version": 2
     }
 ---
@@ -1982,7 +1981,7 @@ data:
 
     CREATE INDEX IF NOT EXISTS idx_payments_checkout_id ON payments(checkout_id);
 
-    -- Control table used by inject/restore scripts
+    -- Runtime settings
     CREATE TABLE IF NOT EXISTS system_config (
         key   VARCHAR(50) PRIMARY KEY,
         value VARCHAR(100) NOT NULL

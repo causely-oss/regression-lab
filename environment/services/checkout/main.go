@@ -318,6 +318,10 @@ func (r *statusRecorder) WriteHeader(code int) {
 
 func metricsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/admin/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: 200}
 		next.ServeHTTP(rec, r)
@@ -567,7 +571,17 @@ func safeCheckoutHandler(w http.ResponseWriter, r *http.Request) {
 	checkoutHandler(w, r)
 }
 
+// isLoopback reports whether the request originated inside the pod.
+func isLoopback(r *http.Request) bool {
+	a := r.RemoteAddr
+	return strings.HasPrefix(a, "127.") || strings.HasPrefix(a, "[::1]:")
+}
+
 func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
+	if !isLoopback(r) {
+		http.NotFound(w, r)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, inject.snapshot())
@@ -624,7 +638,7 @@ func main() {
 				return r.Method + " " + r.URL.Path
 			}),
 			otelhttp.WithFilter(func(r *http.Request) bool {
-				return r.URL.Path != "/metrics" && r.URL.Path != "/health"
+				return r.URL.Path != "/metrics" && r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/admin/")
 			}),
 		),
 		ReadTimeout:  30 * time.Second,

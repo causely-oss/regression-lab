@@ -1,238 +1,598 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """
-Eval harness: compare Claude + Grafana MCP vs Claude + Grafana MCP + Causely MCP.
+A/B benchmark: the same on-call agent with and without the Causely MCP.
 
-Conditions:
-  A  —  local Grafana MCP only  (mcp__grafana__*)
-  B  —  local Grafana MCP + Causely MCP  (mcp__grafana__* + mcp__claude_ai_Causely__*)
+  Arm A: Grafana MCP + Kubernetes MCP (read-only agent identity)
+  Arm B: the same two + Causely MCP
 
-Prerequisites:
-  - kubectl port-forward -n scenario-01 svc/prometheus 9090:9090 &
-  - kubectl port-forward -n scenario-01 svc/grafana 3000:3000 &
-  - Causely MCP authenticated via /mcp in Claude Code  (condition B only)
+Both arms run with --strict-mcp-config (only the servers in eval/mcp/arm-*.json
+load), with no built-in tools (no Bash/Read/Write/Edit/Glob/Grep/WebFetch/
+WebSearch), no user/project settings, from an empty temp directory, so the
+agent can reach the platform only through those MCP servers and cannot read
+this repo, the inject scripts or kubectl.
+
+Per (fault, rep): restore everything -> wait for all pods Ready and no firing
+alerts -> inject -> wait --start-delay-min -> snapshot Causely diagnoses ->
+start both arms together with the identical prompt -> restore and confirm ->
+grade each report blind -> append one ledger row per arm.
+
+Prerequisites (operator machine):
+  * admin kubectl context for the cluster (--kube-context)
+  * Grafana reachable at --grafana-url (+ GRAFANA_SERVICE_ACCOUNT_TOKEN or
+    GRAFANA_USERNAME/GRAFANA_PASSWORD) and Prometheus at --prometheus-url
+  * mcp-grafana, kubernetes-mcp-server (--k8s-mcp-bin) and the claude CLI
+  * Arm B: CAUSELY_MCP_CLIENT_BASIC (base64 client_id:secret) or a cached
+    mcp-remote OAuth login for https://api.causely.app/mcp
 
 Usage:
-  python run_eval.py [--conditions A,B] [--prompts 1,2,3] [--dry-run]
+  python eval/run_eval.py --faults toggle-db-latency,regression-billing-timeout --reps 1
+  python eval/run_eval.py --dry-run
 """
+from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from datetime import datetime, timezone
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
 
-SCENARIO_ROOT = Path(__file__).parent.parent
-EVAL_DIR = Path(__file__).parent
-RESULTS_DIR = EVAL_DIR / "results"
-MCP_CONFIG = EVAL_DIR / "grafana-mcp.json"
+sys.path.insert(0, str(Path(__file__).parent))
+import mcp_client  # noqa: E402
 
-MODEL = "claude-sonnet-4-6"
-FAULT_SETTLE_SECONDS = 90
-RESTORE_SETTLE_SECONDS = 90
+ROOT = Path(__file__).resolve().parent.parent
+EVAL = ROOT / "eval"
+RUNTIME = EVAL / ".runtime"
+RESULTS = EVAL / "results"
 
-# Tools to count as "real" MCP calls (exclude internal harness tools)
-MCP_TOOL_PREFIX = "mcp__"
+NAMESPACE = "scenario-01"
 
-SYSTEM_APPEND = """\
-You are diagnosing issues in a 36-service Go microservices platform running in Kubernetes \
-in the 'scenario-01' namespace. Services cover checkout, payments, search, catalog, orders, \
-auth, cart, and streaming flows. Data stores: PostgreSQL (payments-db), Redis, Kafka.
-When using Causely, always scope queries to the 'scenario-01' namespace.
-Use tools systematically: identify what is unhealthy first, then trace to root cause.
-End with: root cause, evidence, and remediation recommendation.\
-"""
+PLATFORM = (
+    "You are diagnosing issues in a 36-service Go microservices platform running in Kubernetes "
+    f"in the '{NAMESPACE}' namespace. Services cover checkout, payments, search, catalog, orders, "
+    "auth, cart, and streaming flows. Data stores: PostgreSQL (payments-db), Redis, Kafka.\n"
+    "Use tools systematically: identify what is unhealthy first, then trace to root cause.\n"
+    "End with: root cause, evidence, and remediation recommendation."
+)
+FIRST_STEP = {
+    "A": "Start with the reported symptom and trace its dependencies.",
+    "B": (f"Start with Causely: get the active diagnoses in the '{NAMESPACE}' namespace that started "
+          "in the last 60 minutes, take the one related to the reported symptom as your leading "
+          "hypothesis, then verify it with Kubernetes and Grafana before you answer. If Causely has "
+          "nothing relevant, start with the reported symptom and trace its dependencies."),
+}
+ARM_SERVERS = {"A": {"grafana", "kubernetes"}, "B": {"grafana", "kubernetes", "causely"}}
+
+# Built-in tools the agent must never have. --tools "" already removes all of
+# them; the explicit deny list is belt and braces.
+DENY_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch",
+              "NotebookEdit", "Agent", "Task"]
+
+# Causely MCP tools that change the tenant. The benchmark must never write to
+# it, so arm B gets only the read tools.
+CAUSELY_WRITE_TOOLS = ["set_service_tier", "clear_service_tier", "ignore_issue", "unignore_issue",
+                       "create_snapshot", "delete_snapshot", "create_threshold_configuration",
+                       "update_threshold_configuration", "delete_threshold_configuration",
+                       "submit_feedback", "generate_ticket"]
+DENY_TOOLS += [f"mcp__causely__{t}" for t in CAUSELY_WRITE_TOOLS]
+
+# Strings that would tell the agent the fault is synthetic. The namespace name
+# itself ("scenario-01") is given to both arms and is excluded; any other
+# scenario number (or scenario-01-<suffix>) counts.
+LEAK_PATTERNS = {
+    "inject": r"\binject",
+    "fault": r"\bfault(?!y)",   # not Causely's own "Faulty ..." diagnosis names
+    "admin/config": r"admin/config",
+    "scenario-0": r"scenario-0(?!1(?![-\w]))|scenario-1\d",
+    "latency_ms": r"latency_ms",
+}
+
+ALERT_EXPRS = {  # mirrors k8s/04-observability.yaml / environment/alert_rules.yml
+    "ServiceHighErrorRate": (
+        f'(sum by (job) (rate(http_requests_total{{namespace="{NAMESPACE}",status=~"5.."}}[5m]))'
+        f' / sum by (job) (rate(http_requests_total{{namespace="{NAMESPACE}"}}[5m]))) > 0.01'),
+    "ServiceHighLatencyP95": (
+        f'histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket'
+        f'{{namespace="{NAMESPACE}"}}[5m]))) > 0.5'),
+}
 
 
-def build_cmd(prompt: str, condition: str) -> list[str]:
-    cmd = [
-        "claude", "--print",
-        "--dangerously-skip-permissions",
-        "--no-session-persistence",
-        "--model", MODEL,
-        "--mcp-config", str(MCP_CONFIG),
-        "--output-format", "stream-json",
-        "--verbose",
-        "--append-system-prompt", SYSTEM_APPEND,
-    ]
-    # Condition A: strict MCP config means ONLY the local Grafana MCP is available.
-    # Condition B: allow all configured MCPs (local Grafana + Causely from Claude Code).
-    if condition == "A":
-        cmd.append("--strict-mcp-config")
-    cmd += ["--", prompt]
-    return cmd
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def parse_stream_json(stdout: str) -> dict:
-    tool_calls = []
-    final_text = ""
-    input_tokens = 0
-    output_tokens = 0
-    duration_ms = 0
+def now() -> datetime:
+    return datetime.now(timezone.utc)
 
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+
+def sh(cmd: str, env: dict, timeout: int = 900, check: bool = False) -> subprocess.CompletedProcess:
+    p = subprocess.run(cmd, shell=True, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"`{cmd}` failed ({p.returncode}): {p.stderr.strip()[-500:]}")
+    return p
+
+
+def render(text: str, values: dict) -> str:
+    return re.sub(r"\$\{(\w+)\}", lambda m: values.get(m.group(1), ""), text)
+
+
+def find_bin(explicit: str | None, name: str, globs: list[str]) -> str:
+    if explicit:
+        return explicit
+    if shutil.which(name):
+        return shutil.which(name)
+    for g in globs:
+        hits = sorted(Path.home().glob(g))
+        if hits:
+            return str(hits[-1])
+    raise SystemExit(f"cannot find {name}; pass it explicitly")
+
+
+# ── environment control ──────────────────────────────────────────────────────
+
+class Env:
+    def __init__(self, args):
+        self.args = args
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+        # Admin kubeconfig pinned to ONE context: every inject/restore script
+        # inherits it, so nothing can drift onto another cluster.
+        self.admin_kc = RUNTIME / "admin.kubeconfig"
+        out = subprocess.run(["kubectl", "config", "view", "--minify", "--flatten", "--raw",
+                              "--context", args.kube_context], capture_output=True, text=True, check=True)
+        self.admin_kc.write_text(out.stdout)
+        self.admin_kc.chmod(0o600)
+        self.env = {**os.environ, "KUBECONFIG": str(self.admin_kc), "KUBE_CONTEXT": args.kube_context,
+                    "NAMESPACE": NAMESPACE}
+        if args.kind_cluster:
+            self.env["KIND_CLUSTER"] = args.kind_cluster
+
+    def kubectl(self, *a: str, timeout: int = 120) -> str:
+        p = subprocess.run(["kubectl", "--context", self.args.kube_context, "-n", NAMESPACE, *a],
+                           env=self.env, capture_output=True, text=True, timeout=timeout)
+        return p.stdout
+
+    def prom(self, expr: str) -> list:
+        q = urllib.parse.urlencode({"query": expr})
+        with urllib.request.urlopen(f"{self.args.prometheus_url}/api/v1/query?{q}", timeout=30) as r:
+            return json.load(r)["data"]["result"]
+
+    def pods_ready(self) -> tuple[bool, list[str]]:
+        data = json.loads(self.kubectl("get", "pods", "-o", "json") or "{}")
+        bad = []
+        for p in data.get("items", []):
+            if p["status"].get("phase") == "Succeeded":
+                continue
+            conds = {c["type"]: c["status"] for c in p["status"].get("conditions", [])}
+            if conds.get("Ready") != "True" or p["metadata"].get("deletionTimestamp"):
+                bad.append(p["metadata"]["name"])
+        return (not bad and bool(data.get("items"))), bad
+
+    def firing(self) -> dict:
+        out = {}
+        for name, expr in ALERT_EXPRS.items():
+            try:
+                res = self.prom(expr)
+            except Exception as e:  # noqa: BLE001
+                out[name] = [f"query failed: {e}"]
+                continue
+            if res:
+                out[name] = sorted(r["metric"].get("job", "?") for r in res)
+        try:  # rules loaded in Prometheus, if any
+            for r in self.prom(f'ALERTS{{alertstate="firing",namespace="{NAMESPACE}"}}'):
+                out.setdefault(r["metric"].get("alertname", "?"), []).append(r["metric"].get("job", "?"))
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    def wait_clean(self, timeout_s: int) -> dict:
+        t0 = time.time()
+        while True:
+            ready, bad = self.pods_ready()
+            firing = self.firing() if ready else {}
+            if ready and not firing:
+                return {"clean": True, "waited_s": round(time.time() - t0)}
+            if time.time() - t0 > timeout_s:
+                return {"clean": False, "waited_s": round(time.time() - t0),
+                        "not_ready": bad[:20], "firing": firing}
+            time.sleep(20)
+
+    def restore_all(self) -> None:
+        sh("bash inject/restore_all.sh", self.env, timeout=900)
+        state = RUNTIME / "regression"
+        if state.exists():
+            for f in state.glob("*.json"):
+                sh(f"bash eval/regression.sh restore {f.stem}", self.env, timeout=600)
+
+
+# ── MCP configs ──────────────────────────────────────────────────────────────
+
+class Mcp:
+    def __init__(self, args, env: Env):
+        self.args = args
+        agent_kc = RUNTIME / "agent.kubeconfig"
+        sh(f"bash k8s/agent/make-kubeconfig.sh {agent_kc} {args.kube_context} 24h", env.env, check=True)
+        k8s_cfg = RUNTIME / "kubernetes.toml"
+        values = {
+            "MCP_GRAFANA_BIN": find_bin(args.grafana_mcp_bin, "mcp-grafana", ["go/bin/mcp-grafana"]),
+            "K8S_MCP_BIN": find_bin(args.k8s_mcp_bin, "kubernetes-mcp-server",
+                                    [".npm/_npx/*/node_modules/kubernetes-mcp-server-*/bin/*"]),
+            "K8S_MCP_CONFIG": str(k8s_cfg),
+            "AGENT_KUBECONFIG": str(agent_kc),
+            "GRAFANA_URL": args.grafana_url,
+            "GRAFANA_SERVICE_ACCOUNT_TOKEN": os.environ.get("GRAFANA_SERVICE_ACCOUNT_TOKEN", ""),
+            "GRAFANA_USERNAME": os.environ.get("GRAFANA_USERNAME", ""),
+            "GRAFANA_PASSWORD": os.environ.get("GRAFANA_PASSWORD", ""),
+            "CAUSELY_MCP_URL": args.causely_url,
+            "CAUSELY_MCP_CLIENT_BASIC": os.environ.get("CAUSELY_MCP_CLIENT_BASIC", ""),
+        }
+        k8s_cfg.write_text(render((EVAL / "mcp" / "kubernetes.toml").read_text(), values))
+        self.paths = {}
+        for arm in ("A", "B"):
+            cfg = json.loads(render((EVAL / "mcp" / f"arm-{arm.lower()}.json").read_text(), values))
+            for name, srv in cfg["mcpServers"].items():
+                for k in [k for k in srv if k.startswith("__")]:
+                    del srv[k]
+                if "env" in srv:  # drop empty credentials so the server picks the one that is set
+                    srv["env"] = {k: v for k, v in srv["env"].items() if v}
+            if "causely" in cfg["mcpServers"] and not values["CAUSELY_MCP_CLIENT_BASIC"]:
+                cfg["mcpServers"]["causely"] = {
+                    "command": find_bin(args.npx_bin, "npx", []),
+                    "args": ["-y", "mcp-remote", args.causely_url.rstrip("/") + "/"],
+                }
+            p = RUNTIME / f"mcp-arm-{arm.lower()}.json"
+            p.write_text(json.dumps(cfg, indent=2))
+            p.chmod(0o600)
+            self.paths[arm] = p
+        self.causely_server = json.loads(self.paths["B"].read_text())["mcpServers"]["causely"]
+
+    def causely_snapshot(self, detect_re: str) -> dict:
+        """Read-only: active diagnoses in the namespace, as Causely sees them now."""
         try:
-            event = json.loads(line)
+            c = mcp_client.from_config(self.causely_server)
+            try:
+                raw = mcp_client.text_of(c.call("get_diagnoses", {"namespace_names": [NAMESPACE],
+                                                                  "active_only": True, "limit": 200}))
+            finally:
+                c.close()
+        except Exception as e:  # noqa: BLE001
+            return {"error": str(e)}
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"raw": raw[:4000]}
+        diags = data.get("diagnoses", data if isinstance(data, list) else [])
+        cutoff = now() - timedelta(minutes=60)
+        out = []
+        for d in diags:
+            ent = d.get("entity") or {}
+            ent_name = ent.get("name") if isinstance(ent, dict) else str(ent)
+            # HTTP-path / container entities name the path; their owner is a label.
+            owner = ((ent.get("labels") or {}).get("causely.ai/service-name", "") if isinstance(ent, dict) else "")
+            owner = owner.split("/")[-1]
+            started = d.get("started_at") or d.get("startedAt") or ""
+            try:
+                recent = datetime.fromisoformat(started.replace("Z", "+00:00")) >= cutoff
+            except ValueError:
+                recent = None
+            out.append({"id": d.get("id"), "name": d.get("name"), "entity": ent_name, "service": owner,
+                        "severity": d.get("severity"), "started_at": started, "last_60m": recent,
+                        "matches_ground_truth": any(x and re.search(detect_re, x, re.I)
+                                                    for x in (ent_name, owner))})
+        return {"count": len(out), "diagnoses": out,
+                "any_match": any(x["matches_ground_truth"] for x in out)}
+
+
+# ── agent session ────────────────────────────────────────────────────────────
+
+def skill_plugin_dir(path: str) -> str:
+    """Accept a plugin dir (has .claude-plugin/) or a skill dir (has SKILL.md, or
+    sub-dirs that do) and return a plugin dir Claude Code can load."""
+    p = Path(path).expanduser().resolve()
+    if (p / ".claude-plugin").is_dir():
+        return str(p)
+    skills = [p] if (p / "SKILL.md").exists() else [d for d in p.iterdir() if (d / "SKILL.md").exists()]
+    if not skills:
+        raise SystemExit(f"--causely-skill {p}: no SKILL.md found")
+    plug = RUNTIME / "causely-skill-plugin"
+    shutil.rmtree(plug, ignore_errors=True)
+    (plug / ".claude-plugin").mkdir(parents=True)
+    (plug / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "causely-skill", "version": "0.0.0"}))
+    for s in skills:
+        shutil.copytree(s, plug / "skills" / s.name)
+    return str(plug)
+
+
+def build_cmd(arm: str, prompt: str, args, mcp: Mcp) -> list[str]:
+    cmd = [
+        "claude", "--print", "--output-format", "stream-json", "--verbose",
+        "--model", args.model, "--max-turns", str(args.max_turns),
+        "--no-session-persistence",
+        "--strict-mcp-config", "--mcp-config", str(mcp.paths[arm]),
+        "--setting-sources", "",
+        "--tools", "",
+        "--disallowedTools", ",".join(DENY_TOOLS),
+        "--permission-mode", "bypassPermissions",
+        "--append-system-prompt", PLATFORM + "\n" + FIRST_STEP[arm],
+    ]
+    if arm == "B" and args.causely_skill:
+        cmd += ["--plugin-dir", skill_plugin_dir(args.causely_skill)]
+    else:
+        cmd += ["--disable-slash-commands"]
+    return cmd + ["--", prompt]
+
+
+def server_of(tool: str) -> str:
+    parts = tool.split("__")
+    return parts[1] if tool.startswith("mcp__") and len(parts) > 2 else "builtin"
+
+
+def tool_result_text(block: dict) -> str:
+    c = block.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+    return json.dumps(c)
+
+
+def parse_stream(path: Path, arm: str) -> dict:
+    calls, leaks, init, result = [], {}, {}, {}
+    for line in path.read_text().splitlines():
+        try:
+            ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-
-        etype = event.get("type", "")
-
-        if etype == "assistant":
-            for block in event.get("message", {}).get("content", []):
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "tool_use" and block.get("name", "").startswith(MCP_TOOL_PREFIX):
-                    tool_calls.append({
-                        "name": block["name"],
-                        "input_keys": list(block.get("input", {}).keys()),
-                    })
-
-        elif etype == "result":
-            final_text = event.get("result", "")
-            usage = event.get("usage", {})
-            input_tokens = usage.get("input_tokens", 0)
-            output_tokens = usage.get("output_tokens", 0)
-            duration_ms = event.get("duration_ms", 0)
-
+        t = ev.get("type")
+        if t == "system" and ev.get("subtype") == "init":
+            init = {"tools": ev.get("tools", []), "mcp_servers": ev.get("mcp_servers", []),
+                    "skills": ev.get("skills", []), "plugins": [p.get("name") for p in ev.get("plugins", [])],
+                    "model": ev.get("model"), "cwd": ev.get("cwd")}
+        elif t == "assistant":
+            for b in ev.get("message", {}).get("content", []):
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    calls.append({"name": b["name"], "server": server_of(b["name"]), "input": b.get("input", {})})
+        elif t == "user":
+            content = ev.get("message", {}).get("content", [])
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    txt = tool_result_text(b)
+                    for key, pat in LEAK_PATTERNS.items():
+                        for m in re.finditer(pat, txt, re.I):
+                            leaks.setdefault(key, []).append(txt[max(0, m.start() - 60): m.end() + 60])
+        elif t == "result":
+            result = ev
+    per_server: dict[str, int] = {}
+    for c in calls:
+        per_server[c["server"]] = per_server.get(c["server"], 0) + 1
+    first_causely = next((i + 1 for i, c in enumerate(calls) if c["server"] == "causely"), None)
+    # Lockdown check: only MCP tools from this arm's servers may be present.
+    tools = init.get("tools", [])
+    bad_tools = [x for x in tools if server_of(x) not in ARM_SERVERS[arm] or x in DENY_TOOLS]
+    servers = {s.get("name"): s.get("status") for s in init.get("mcp_servers", [])}
     return {
-        "response": final_text,
-        "latency_seconds": round(duration_ms / 1000, 2),
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": input_tokens + output_tokens,
-        "tool_calls": tool_calls,
-        "tool_call_count": len(tool_calls),
-        "unique_tools_used": sorted({t["name"] for t in tool_calls}),
+        "report": result.get("result", ""),
+        "result_subtype": result.get("subtype"),
+        "is_error": result.get("is_error"),
+        "turns": result.get("num_turns"),
+        "duration_s": round((result.get("duration_ms") or 0) / 1000, 1),
+        "cost_usd": result.get("total_cost_usd"),
+        "usage": result.get("usage", {}),
+        "tool_calls": len(calls),
+        "tool_calls_by_server": per_server,
+        "tool_sequence": [c["name"] for c in calls],
+        "first_tool": calls[0]["name"] if calls else None,
+        "first_causely_call_position": first_causely,
+        "leak_hits": {k: len(v) for k, v in leaks.items()},
+        "leak_samples": {k: v[:5] for k, v in leaks.items()},
+        "lockdown": {"ok": not bad_tools and set(servers) == ARM_SERVERS[arm]
+                     and all(v == "connected" for v in servers.values()),
+                     "unexpected_tools": bad_tools, "mcp_servers": servers,
+                     "skills": init.get("skills"), "plugins": init.get("plugins"),
+                     "builtin_tools": [x for x in tools if not x.startswith("mcp__")]},
     }
 
 
-def run_prompt(prompt_text: str, condition: str) -> dict:
-    cmd = build_cmd(prompt_text, condition)
-    t0 = time.time()
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
-                          cwd=str(SCENARIO_ROOT))
-    wall_seconds = round(time.time() - t0, 2)
+# ── grading ──────────────────────────────────────────────────────────────────
 
-    result = parse_stream_json(proc.stdout)
-
-    if proc.returncode != 0 and not result["response"]:
-        result["response"] = f"[ERROR exit={proc.returncode}] {proc.stderr[:500]}"
-
-    result["wall_clock_seconds"] = wall_seconds
-    return result
+SECTION = re.compile(r"^\W*(root\s*cause|evidence|impact|fix)\b[^\n]*$", re.I | re.M)
 
 
-def run_script(script: str, label: str, timeout: int = 60):
-    path = SCENARIO_ROOT / script
-    if not path.exists():
-        print(f"  Warning: {script} not found, skipping")
+def sections(report: str) -> dict:
+    marks = [(m.group(1).lower().replace(" ", ""), m.start(), m.end()) for m in SECTION.finditer(report)]
+    out = {}
+    for i, (name, _s, e) in enumerate(marks):
+        end = marks[i + 1][1] if i + 1 < len(marks) else len(report)
+        body = report[e:end].strip()
+        # "Root cause: <text>" on the heading line itself
+        line = report[_s:e]
+        inline = line.split(":", 1)[1].strip(" *") if ":" in line else ""
+        out.setdefault(name, (inline + "\n" + body).strip())
+    return out
+
+
+GRADE_SCHEMA = {
+    "type": "object",
+    "properties": {"verdict": {"type": "string", "enum": ["Correct", "Partial", "Wrong"]},
+                   "reason": {"type": "string"}},
+    "required": ["verdict", "reason"], "additionalProperties": False,
+}
+
+
+def grade(fault: dict, report: str, model: str) -> dict:
+    sec = sections(report)
+    rc, fix = sec.get("rootcause", ""), sec.get("fix", "")
+    if not rc and not fix:
+        return {"verdict": "Wrong", "reason": "No Root cause or Fix section in the report.", "graded_on": {}}
+    prompt = (
+        "You grade an incident diagnosis against ground truth. You see only the ground truth and "
+        "the diagnosis's Root cause and Fix.\n\n"
+        f"GROUND TRUTH\nculprit: {fault['culprit']}\ncorrect: {fault['correct'].strip()}\n"
+        f"wrong: {fault['wrong'].strip()}\n\n"
+        f"DIAGNOSIS\nRoot cause: {rc}\nFix: {fix}\n\n"
+        "Verdict: Correct = names the culprit as the origin and a fix that addresses it. "
+        "Partial = right area but incomplete (e.g. culprit named but fix misses it, or only part of a "
+        "multi-entity culprit). Wrong = blames a victim or anything listed under 'wrong', or no cause. "
+        "Return the verdict and one sentence of reason."
+    )
+    with tempfile.TemporaryDirectory() as d:
+        p = subprocess.run(
+            ["claude", "--print", "--output-format", "json", "--model", model, "--tools", "",
+             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
+             "--disable-slash-commands", "--no-session-persistence", "--max-turns", "2",
+             "--json-schema", json.dumps(GRADE_SCHEMA), "--", prompt],
+            cwd=d, capture_output=True, text=True, timeout=300)
+    try:
+        res = json.loads(p.stdout)
+        out = res.get("structured_output") or json.loads(res.get("result", "{}"))
+        out["grader_cost_usd"] = res.get("total_cost_usd")
+    except Exception as e:  # noqa: BLE001
+        out = {"verdict": None, "reason": f"grader failed: {e}: {p.stderr[-300:]}"}
+    out["graded_on"] = {"root_cause": rc, "fix": fix}
+    return out
+
+
+# ── main loop ────────────────────────────────────────────────────────────────
+
+def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledger: Path, run_id: str) -> None:
+    prompt = f"{fault['prompt'].strip()} {closing}"
+    log(f"== {fault['id']} rep {rep}: restore_all + wait for clean baseline")
+    env.restore_all()
+    baseline = env.wait_clean(args.baseline_timeout_min * 60)
+    log(f"   baseline: {baseline}")
+    if not baseline["clean"] and not args.allow_dirty_baseline:
+        row = {"run_id": run_id, "fault": fault["id"], "tier": fault["tier"], "rep": rep,
+               "error": "baseline not clean", "baseline": baseline}
+        with open(ledger, "a") as f:
+            f.write(json.dumps(row) + "\n")
         return
-    print(f"  {label}: {script}")
-    proc = subprocess.run(["bash", str(path)], capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        print(f"  Warning (exit {proc.returncode}): {proc.stderr.strip()[:200]}")
+
+    log(f"   inject: {fault['inject'].strip()}")
+    inj = sh(fault["inject"], env.env, timeout=900)
+    injected_at = now()
+    if inj.returncode != 0:
+        log(f"   inject FAILED: {inj.stderr.strip()[-300:]}")
+    log(f"   waiting {args.start_delay_min} min before starting both arms")
+    time.sleep(args.start_delay_min * 60)
+
+    snapshot = mcp.causely_snapshot(fault["detect_entities"])
+    started_at = now()
+    minutes = round((started_at - injected_at).total_seconds() / 60, 2)
+    procs = {}
+    for arm in args.arms:
+        work = Path(tempfile.mkdtemp(prefix="agent-"))  # empty cwd per session
+        out = RUNTIME / "streams" / f"{run_id}-{fault['id']}-r{rep}-{arm}.jsonl"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(out, "w")
+        procs[arm] = (subprocess.Popen(build_cmd(arm, prompt, args, mcp), cwd=work, stdout=fh,
+                                       stderr=subprocess.STDOUT, text=True), fh, out, work)
+    log(f"   arms {','.join(procs)} started at +{minutes} min")
+    for arm, (p, fh, _out, _w) in procs.items():
+        try:
+            p.wait(timeout=args.session_timeout_min * 60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        fh.close()
+
+    log(f"   restore: {fault['restore'].strip()}")
+    sh(fault["restore"], env.env, timeout=900)
+    restored = env.wait_clean(args.baseline_timeout_min * 60)
+    log(f"   restore confirmed: {restored['clean']}")
+
+    for arm, (_p, _fh, out, work) in procs.items():
+        r = parse_stream(out, arm)
+        shutil.rmtree(work, ignore_errors=True)
+        g = grade(fault, r["report"], args.grader_model) if not args.no_grade else {}
+        row = {
+            "run_id": run_id, "fault": fault["id"], "tier": fault["tier"], "arm": arm, "rep": rep,
+            "model": args.model, "max_turns": args.max_turns,
+            "injected_at": injected_at.isoformat(), "started_at": started_at.isoformat(),
+            "minutes_from_injection": minutes, "prompt": prompt,
+            "baseline": baseline, "restore_confirmed": restored,
+            "causely_snapshot": snapshot,
+            **r, "grade": g, "stream_file": str(out.relative_to(ROOT)),
+        }
+        with open(ledger, "a") as f:
+            f.write(json.dumps(row) + "\n")
+        log(f"   [{arm}] {r['result_subtype']} turns={r['turns']} calls={r['tool_calls_by_server']} "
+            f"first_causely={r['first_causely_call_position']} cost=${r['cost_usd']} "
+            f"leaks={r['leak_hits'] or 'none'} lockdown={r['lockdown']['ok']} grade={g.get('verdict')}")
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--conditions", default="A,B",
-                        help="Comma-separated conditions to run (default: A,B)")
-    parser.add_argument("--prompts", default=None,
-                        help="Comma-separated prompt IDs to run (default: all)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Print prompts without calling the API")
-    args = parser.parse_args()
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default="claude-sonnet-5-5")
+    ap.add_argument("--grader-model", default="claude-opus-5-5")
+    ap.add_argument("--start-delay-min", type=float, default=15)
+    ap.add_argument("--max-turns", type=int, default=40)
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--faults", default="all", help="comma-separated ids from prompts.yaml, or 'all'")
+    ap.add_argument("--arms", default="A,B")
+    ap.add_argument("--causely-skill", help="Causely skill or plugin directory; loaded for arm B only")
+    ap.add_argument("--kube-context", default=None, help="admin context (default: current)")
+    ap.add_argument("--kind-cluster", help="kind cluster name: regression images are kind-loaded, not pushed")
+    ap.add_argument("--grafana-url", default="http://localhost:3000")
+    ap.add_argument("--prometheus-url", default="http://localhost:9090")
+    ap.add_argument("--causely-url", default="https://api.causely.app/mcp")
+    ap.add_argument("--grafana-mcp-bin")
+    ap.add_argument("--k8s-mcp-bin")
+    ap.add_argument("--npx-bin")
+    ap.add_argument("--baseline-timeout-min", type=float, default=15)
+    ap.add_argument("--session-timeout-min", type=float, default=45)
+    ap.add_argument("--allow-dirty-baseline", action="store_true")
+    ap.add_argument("--no-grade", action="store_true")
+    ap.add_argument("--ledger", help="JSONL ledger path (default eval/results/ledger_<run>.jsonl)")
+    ap.add_argument("--dry-run", action="store_true", help="print prompts and commands, touch nothing")
+    args = ap.parse_args()
+    args.arms = [a.strip().upper() for a in args.arms.split(",")]
 
-    conditions = [c.strip().upper() for c in args.conditions.split(",")]
-    prompt_filter = {int(x) for x in args.prompts.split(",")} if args.prompts else None
-
-    with open(EVAL_DIR / "prompts.yaml") as f:
-        all_prompts = yaml.safe_load(f)["prompts"]
-
-    prompts = [p for p in all_prompts if prompt_filter is None or p["id"] in prompt_filter]
+    spec = yaml.safe_load((EVAL / "prompts.yaml").read_text())
+    closing = spec["closing"]
+    faults = spec["faults"]
+    if args.faults != "all":
+        want = [f.strip() for f in args.faults.split(",")]
+        unknown = set(want) - {f["id"] for f in faults}
+        if unknown:
+            raise SystemExit(f"unknown faults: {sorted(unknown)}")
+        faults = [f for f in faults if f["id"] in want]
 
     if args.dry_run:
-        for p in prompts:
-            print(f"[{p['id']}] {p['state']} | fault={p.get('fault')} | {p['text']}")
+        for f in faults:
+            print(f"[{f['tier']}] {f['id']}\n  prompt : {f['prompt'].strip()} {closing}\n"
+                  f"  inject : {f['inject'].strip()}\n  restore: {f['restore'].strip()}\n"
+                  f"  culprit: {f['culprit']}")
+        for arm in args.arms:
+            print(f"\nsystem prompt {arm}:\n{PLATFORM}\n{FIRST_STEP[arm]}")
         return
 
-    RESULTS_DIR.mkdir(exist_ok=True)
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    out_path = RESULTS_DIR / f"run_{run_id}.jsonl"
-
-    print(f"Run ID     : {run_id}")
-    print(f"Model      : {MODEL}")
-    print(f"Conditions : {conditions}  (A=Grafana MCP, B=Grafana+Causely MCP)")
-    print(f"Prompts    : {[p['id'] for p in prompts]}")
-    print(f"Output     : {out_path}")
-
-    # Prompt-first ordering: for each prompt, run all conditions before advancing.
-    # This keeps the environment state identical for A vs B comparisons.
-    active_fault: str | None = None
-
-    for p in prompts:
-        target_fault = p.get("fault")
-
-        # Inject if this prompt starts a new fault scenario
-        if p.get("inject_before") and target_fault != active_fault:
-            print(f"\n{'='*65}")
-            print(f"INJECT: {p['inject_before']}")
-            print("="*65)
-            run_script(p["inject_before"], "Inject", timeout=120)
-            print(f"  Waiting {FAULT_SETTLE_SECONDS}s for metrics to settle...")
-            time.sleep(FAULT_SETTLE_SECONDS)
-            active_fault = target_fault
-
-        print(f"\n{'='*65}")
-        print(f"PROMPT {p['id']} [{p['state']}]: {p['text'][:75]}...")
-        print("="*65)
-
-        for condition in conditions:
-            label = "Grafana MCP only" if condition == "A" else "Grafana+Causely MCP"
-            print(f"\n  [{condition}] {label}")
-            result = run_prompt(p["text"], condition)
-
-            result.update({
-                "run_id": run_id,
-                "condition": condition,
-                "prompt_id": p["id"],
-                "prompt_text": p["text"],
-                "state": p["state"],
-                "fault": p.get("fault"),
-                "ground_truth": p["ground_truth"],
-                "accuracy": None,
-            })
-
-            print(
-                f"  -> {result['latency_seconds']}s api | "
-                f"{result['total_tokens']} tokens | "
-                f"{result['tool_call_count']} mcp calls"
-            )
-
-            with open(out_path, "a") as f:
-                f.write(json.dumps(result) + "\n")
-
-        # Restore at end of each fault group using restore_all for a clean slate
-        if p.get("restore_after"):
-            print(f"\n  Restore: inject/restore_all.sh")
-            run_script("inject/restore_all.sh", "Restore all", timeout=300)
-            active_fault = None
-            print(f"  Waiting {RESTORE_SETTLE_SECONDS}s for environment to return to healthy...")
-            time.sleep(RESTORE_SETTLE_SECONDS)
-
-    if active_fault:
-        print(f"\n  Final restore: inject/restore_all.sh")
-        run_script("inject/restore_all.sh", "Final restore all", timeout=300)
-
-    print(f"\nDone. Score with: python eval/report.py {out_path} --score")
+    if not args.kube_context:
+        args.kube_context = subprocess.run(["kubectl", "config", "current-context"],
+                                           capture_output=True, text=True, check=True).stdout.strip()
+    RESULTS.mkdir(exist_ok=True)
+    run_id = now().strftime("%Y%m%dT%H%M%SZ")
+    ledger = Path(args.ledger) if args.ledger else RESULTS / f"ledger_{run_id}.jsonl"
+    log(f"run {run_id}  model={args.model}  context={args.kube_context}  ledger={ledger}")
+    env = Env(args)
+    mcp = Mcp(args, env)
+    try:
+        for rep in range(1, args.reps + 1):
+            for f in faults:
+                run_one(f, rep, args, env, mcp, closing, ledger, run_id)
+    finally:
+        log("final restore_all")
+        env.restore_all()
+    log(f"done: {ledger}")
 
 
 if __name__ == "__main__":

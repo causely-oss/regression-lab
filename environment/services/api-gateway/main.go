@@ -418,7 +418,7 @@ func router() http.Handler {
 	mux.HandleFunc("/profile/", profileHandler)
 
 	return otelhttp.NewHandler(metricsMiddleware(mux), "api-gateway", otelhttp.WithFilter(func(r *http.Request) bool {
-		return r.URL.Path != "/metrics" && r.URL.Path != "/health"
+		return r.URL.Path != "/metrics" && r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/admin/")
 	}))
 }
 

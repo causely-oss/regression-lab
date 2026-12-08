@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """
 generate_dashboard.py
-Generates the Grafana dashboard JSON for scenario-01 and writes it to:
+Generates the platform Grafana dashboard JSON and writes it to:
   - environment/grafana-dashboard.json        (docker-compose volume)
   - k8s/01-configmaps.yaml                   (k8s ConfigMap, inline)
 """
@@ -206,7 +206,7 @@ panels.append(timeseries(
     unit="ms", x=0, y=y, w=12, h=8
 ))
 panels.append(timeseries(
-    "p95 Latency — Deep Chain: Catalog→Review→Rec→Analytics→Reporting (ms)",
+    "p95 Latency — Catalog Flow (ms)",
     [
         (p95("api-gateway"),               "api-gateway"),
         (p95("catalog-service"),           "catalog-service"),
@@ -395,12 +395,12 @@ dashboard = {
     "panels": panels,
     "refresh": "10s",
     "schemaVersion": 38,
-    "tags": ["oncall-eval", "scenario-01"],
+    "tags": ["platform"],
     "time": {"from": "now-30m", "to": "now"},
     "timepicker": {},
     "timezone": "browser",
-    "title": "Scenario 01 — Full Platform (36 services)",
-    "uid": "scenario-01-checkout",
+    "title": "Platform Overview (36 services)",
+    "uid": "platform-overview",
     "version": 2,
 }
 
@@ -422,11 +422,11 @@ with open(cm_path, "r") as f:
 
 # Indent every line of the JSON by 4 spaces (for the ConfigMap data block)
 indented_json = "\n".join("    " + line for line in dashboard_json.splitlines())
-new_block = f"  scenario-01.json: |\n{indented_json}\n"
+new_block = f"  platform-overview.json: |\n{indented_json}\n"
 
-# Replace everything between "scenario-01.json: |" and the next "---" or end of file
+# Replace everything between "platform-overview.json: |" and the next "---" or end of file
 cm_content = re.sub(
-    r"  scenario-01\.json: \|.*?(?=\n---|\Z)",
+    r"  platform-overview\.json: \|.*?(?=\n---|\Z)",
     lambda _: new_block.rstrip(),
     cm_content,
     flags=re.DOTALL,
