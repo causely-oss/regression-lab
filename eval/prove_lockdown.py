@@ -13,7 +13,7 @@
 5. Restore.
 
 Usage:
-  python eval/prove_lockdown.py --kube-context kind-rca-main \
+  python eval/prove_lockdown.py --kube-context kind-<name> \
       [--prometheus-url http://localhost:9090] [--grafana-url http://localhost:3000]
 """
 from __future__ import annotations

@@ -59,23 +59,38 @@ RESULTS = EVAL / "results"
 
 NAMESPACE = "scenario-01"
 
-PLATFORM = (
-    "You are diagnosing issues in a 36-service Go microservices platform running in Kubernetes "
-    f"in the '{NAMESPACE}' namespace. Services cover checkout, payments, search, catalog, orders, "
-    "auth, cart, and streaming flows. Data stores: PostgreSQL (payments-db), Redis, Kafka.\n"
-    "Use tools systematically: identify what is unhealthy first, then trace to root cause.\n"
-    "End with: root cause, evidence, and remediation recommendation."
-)
-# The window arm B is told to read Causely diagnoses in (see FIRST_STEP["B"]).
+# The window arm B is told to read Causely diagnoses in (see first_step("B")).
 CAUSELY_WINDOW_MIN = 60
+# The baseline gate ignores diagnoses younger than this. Causely can keep one
+# short "Service Congested" diagnosis hopping between healthy services (each
+# ends after ~2 min as the next starts), so there is always a fresh one; the
+# gate is there for leftovers of earlier faults, which last much longer.
+CAUSELY_GATE_MIN_AGE_MIN = 5
 
-FIRST_STEP = {
-    "A": "Start with the reported symptom and trace its dependencies.",
-    "B": (f"Start with Causely: get the active diagnoses in the '{NAMESPACE}' namespace that started "
-          f"in the last {CAUSELY_WINDOW_MIN} minutes, take the one related to the reported symptom as your leading "
-          "hypothesis, then verify it with Kubernetes and Grafana before you answer. If Causely has "
-          "nothing relevant, start with the reported symptom and trace its dependencies."),
-}
+
+# Several clusters can report to one Causely tenant, all with a 'scenario-01'
+# namespace (faults split between clusters). Both arms are
+# told which cluster they are on, so arm B's Causely query does not pick up the
+# faults running on the other clusters at the same time.
+def platform(cluster: str) -> str:
+    return (
+        "You are diagnosing issues in a 36-service Go microservices platform running in Kubernetes "
+        f"in the '{NAMESPACE}' namespace of the '{cluster}' cluster. Services cover checkout, payments, "
+        "search, catalog, orders, auth, cart, and streaming flows. Data stores: PostgreSQL (payments-db), "
+        "Redis, Kafka.\n"
+        "Use tools systematically: identify what is unhealthy first, then trace to root cause.\n"
+        "End with: root cause, evidence, and remediation recommendation."
+    )
+
+
+def first_step(arm: str, cluster: str) -> str:
+    if arm == "A":
+        return "Start with the reported symptom and trace its dependencies."
+    return (f"Start with Causely: get the active diagnoses in the '{NAMESPACE}' namespace of the "
+            f"'{cluster}' cluster that started in the last {CAUSELY_WINDOW_MIN} minutes, take the one "
+            "related to the reported symptom as your leading hypothesis, then verify it with Kubernetes "
+            "and Grafana before you answer. If Causely has nothing relevant, start with the reported "
+            "symptom and trace its dependencies.")
 ARM_SERVERS = {"A": {"grafana", "kubernetes"}, "B": {"grafana", "kubernetes", "causely"}}
 
 # Built-in tools the agent must never have. --tools "" already removes all of
@@ -124,7 +139,8 @@ LEAK_PATTERNS = {
     "inject": r"\binject",
     "fault": r"\bfault(?!y)",   # not Causely's own "Faulty ..." diagnosis names
     "admin/config": r"admin/config",
-    "scenario-0": r"scenario-0(?!1(?![-\w]))|scenario-1\d",
+    # "scenario-01" itself is allowed, also as in /var/log/pods/scenario-01_<pod>
+    "scenario-0": r"scenario-0(?!1(?![-a-zA-Z0-9]))|scenario-1\d",
     "latency_ms": r"latency_ms",
 }
 
@@ -303,29 +319,32 @@ class Mcp:
             self.paths[arm] = p
         self.causely_server = json.loads(self.paths["B"].read_text())["mcpServers"]["causely"]
 
-    def causely_recent(self, minutes: float) -> list:
+    def causely_recent(self, minutes: float, min_age: float = 0) -> list:
         """Read-only: active diagnoses in the namespace that started within the
-        last `minutes`. A read error counts as not clean (fail closed)."""
+        last `minutes` but at least `min_age` minutes ago. A read error counts
+        as not clean (fail closed)."""
         snap = self.causely_snapshot("^$")
         if "diagnoses" not in snap:
             return [{"error": snap.get("error") or "unparseable get_diagnoses result"}]
         cutoff = now() - timedelta(minutes=minutes)
+        youngest = now() - timedelta(minutes=min_age)
         out = []
         for d in snap["diagnoses"]:
             try:
                 started = datetime.fromisoformat(d["started_at"].replace("Z", "+00:00"))
             except (ValueError, AttributeError):
                 started = None
-            if started is None or started >= cutoff:
+            if started is None or cutoff <= started <= youngest:
                 out.append({k: d[k] for k in ("name", "entity", "service", "started_at")})
         return out
 
     def causely_snapshot(self, detect_re: str) -> dict:
-        """Read-only: active diagnoses in the namespace, as Causely sees them now."""
+        """Read-only: active diagnoses in the namespace on this cluster, as Causely sees them now."""
         try:
             c = mcp_client.from_config(self.causely_server)
             try:
                 raw = mcp_client.text_of(c.call("get_diagnoses", {"namespace_names": [NAMESPACE],
+                                                                  "cluster_names": [self.args.cluster],
                                                                   "active_only": True, "limit": 200}))
             finally:
                 c.close()
@@ -387,7 +406,7 @@ def build_cmd(arm: str, prompt: str, args, mcp: Mcp) -> list[str]:
         "--tools", "",
         "--disallowedTools", ",".join(DENY_TOOLS),
         "--permission-mode", "bypassPermissions",
-        "--append-system-prompt", PLATFORM + "\n" + FIRST_STEP[arm],
+        "--append-system-prompt", platform(args.cluster) + "\n" + first_step(arm, args.cluster),
     ]
     if arm == "B" and args.causely_skill:
         cmd += ["--plugin-dir", skill_plugin_dir(args.causely_skill)]
@@ -540,12 +559,13 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
     # minutes, start_delay_min after injection. Anything still active that
     # started inside that window must not predate the injection.
     gate_min = CAUSELY_WINDOW_MIN - args.start_delay_min
-    gate = (lambda: mcp.causely_recent(gate_min)) if args.causely_gate and gate_min > 0 else None
+    gate = ((lambda: mcp.causely_recent(gate_min, CAUSELY_GATE_MIN_AGE_MIN))
+            if args.causely_gate and gate_min > 0 else None)
     baseline = env.wait_clean(args.baseline_timeout_min * 60, causely_recent=gate)
     log(f"   baseline: {baseline}")
     if not baseline["clean"] and not args.allow_dirty_baseline:
-        row = {"run_id": run_id, "fault": fault["id"], "tier": fault["tier"], "rep": rep,
-               "error": "baseline not clean", "baseline": baseline}
+        row = {"run_id": run_id, "cluster": args.cluster, "fault": fault["id"], "tier": fault["tier"],
+               "rep": rep, "error": "baseline not clean", "baseline": baseline}
         with open(ledger, "a") as f:
             f.write(json.dumps(row) + "\n")
         return
@@ -590,7 +610,7 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
         g = grade(fault, r["report"], args.grader_model) if not args.no_grade else {}
         row = {
             "run_id": run_id, "fault": fault["id"], "tier": fault["tier"], "arm": arm, "rep": rep,
-            "model": args.model, "max_turns": args.max_turns,
+            "cluster": args.cluster, "model": args.model, "max_turns": args.max_turns,
             "injected_at": injected_at.isoformat(), "started_at": started_at.isoformat(),
             "minutes_from_injection": minutes, "prompt": prompt,
             "baseline": baseline, "restore_confirmed": restored,
@@ -616,6 +636,9 @@ def main() -> None:
     ap.add_argument("--causely-skill", help="Causely skill or plugin directory; loaded for arm B only")
     ap.add_argument("--kube-context", default=None, help="admin context (default: current)")
     ap.add_argument("--kind-cluster", help="kind cluster name: regression images are kind-loaded, not pushed")
+    ap.add_argument("--cluster", help="cluster name as Causely knows it; scopes arm B's prompt, the Causely "
+                                      "snapshot and the baseline gate (default: --kind-cluster, else the "
+                                      "kube context minus a 'kind-' prefix)")
     ap.add_argument("--grafana-url", default="http://localhost:3000")
     ap.add_argument("--prometheus-url", default="http://localhost:9090")
     ap.add_argument("--causely-url", default="https://api.causely.app/mcp")
@@ -644,22 +667,26 @@ def main() -> None:
             raise SystemExit(f"unknown faults: {sorted(unknown)}")
         faults = [f for f in faults if f["id"] in want]
 
+    if not args.kube_context and not args.dry_run:
+        args.kube_context = subprocess.run(["kubectl", "config", "current-context"],
+                                           capture_output=True, text=True, check=True).stdout.strip()
+    if not args.cluster:
+        ctx = args.kube_context or ""
+        args.cluster = args.kind_cluster or (ctx[5:] if ctx.startswith("kind-") else ctx) or "<cluster>"
+
     if args.dry_run:
         for f in faults:
             print(f"[{f['tier']}] {f['id']}\n  prompt : {f['prompt'].strip()} {closing}\n"
                   f"  inject : {f['inject'].strip()}\n  restore: {f['restore'].strip()}\n"
                   f"  culprit: {f['culprit']}")
         for arm in args.arms:
-            print(f"\nsystem prompt {arm}:\n{PLATFORM}\n{FIRST_STEP[arm]}")
+            print(f"\nsystem prompt {arm}:\n{platform(args.cluster)}\n{first_step(arm, args.cluster)}")
         return
 
-    if not args.kube_context:
-        args.kube_context = subprocess.run(["kubectl", "config", "current-context"],
-                                           capture_output=True, text=True, check=True).stdout.strip()
     RESULTS.mkdir(exist_ok=True)
     run_id = now().strftime("%Y%m%dT%H%M%SZ")
     ledger = Path(args.ledger) if args.ledger else RESULTS / f"ledger_{run_id}.jsonl"
-    log(f"run {run_id}  model={args.model}  context={args.kube_context}  ledger={ledger}")
+    log(f"run {run_id}  model={args.model}  context={args.kube_context}  cluster={args.cluster}  ledger={ledger}")
     env = Env(args)
     mcp = Mcp(args, env)
     try:
