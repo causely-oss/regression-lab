@@ -77,7 +77,7 @@ data:
       filelog:
         include: [/var/log/pods/scenario-01_*/*/*.log]
         exclude: [/var/log/pods/scenario-01_otel-collector-*/*/*.log]
-        start_at: end
+        start_at: beginning
         include_file_path: true
         operators:
           - type: container
