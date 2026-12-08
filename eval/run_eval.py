@@ -86,6 +86,32 @@ CAUSELY_WRITE_TOOLS = ["set_service_tier", "clear_service_tier", "ignore_issue",
                        "submit_feedback", "generate_ticket"]
 DENY_TOOLS += [f"mcp__causely__{t}" for t in CAUSELY_WRITE_TOOLS]
 
+# Plugins built into the claude CLI load even with --setting-sources "". Turn
+# them off through --settings (which still applies). cc-plugin-sec-default is
+# the organization's managed security layer: it cannot be disabled from a user
+# setting and has no skills, hooks, MCP servers or prompt content, so it is the
+# only plugin allowed (besides arm B's --causely-skill). Any other plugin
+# fails the lockdown check, so a CLI update that adds one is caught.
+BUILTIN_PLUGINS_OFF = ["cc-plugin-agents-md", "cc-plugin-telemetry", "cc-plugin-privacy",
+                       "cc-plugin-plugin-authoring", "cc-plugin-verbs", "cc-plugin-easel",
+                       "cc-plugin-sec-default"]
+ALLOWED_PLUGINS = {"cc-plugin-sec-default", "causely-skill"}
+
+
+def agent_env() -> dict:
+    """Environment for agent and grader sessions: the operator's, minus every
+    CLAUDE* variable and ANTHROPIC_BASE_URL, so a harness started from inside a
+    Claude Code session (desktop app, IDE, another agent) doesn't hand the agent
+    that session's ids, messaging socket or notes dir.
+
+    Agent sessions also get stdin=DEVNULL: `claude -p` adds piped stdin to the
+    prompt, so an inherited stdin (e.g. `python3 - <<EOF`) reached the agent."""
+    return {k: v for k, v in os.environ.items()
+            if not (k.startswith("CLAUDE") or k == "ANTHROPIC_BASE_URL")}
+
+
+AGENT_SETTINGS = json.dumps({"enabledPlugins": {f"{n}@builtin": False for n in BUILTIN_PLUGINS_OFF}})
+
 # Strings that would tell the agent the fault is synthetic. The namespace name
 # itself ("scenario-01") is given to both arms and is excluded; any other
 # scenario number (or scenario-01-<suffix>) counts.
@@ -320,7 +346,7 @@ def build_cmd(arm: str, prompt: str, args, mcp: Mcp) -> list[str]:
         "--model", args.model, "--max-turns", str(args.max_turns),
         "--no-session-persistence",
         "--strict-mcp-config", "--mcp-config", str(mcp.paths[arm]),
-        "--setting-sources", "",
+        "--setting-sources", "", "--settings", AGENT_SETTINGS,
         "--tools", "",
         "--disallowedTools", ",".join(DENY_TOOLS),
         "--permission-mode", "bypassPermissions",
@@ -381,6 +407,9 @@ def parse_stream(path: Path, arm: str) -> dict:
     tools = init.get("tools", [])
     bad_tools = [x for x in tools if server_of(x) not in ARM_SERVERS[arm] or x in DENY_TOOLS]
     servers = {s.get("name"): s.get("status") for s in init.get("mcp_servers", [])}
+    plugin_names = [p.get("name") if isinstance(p, dict) else str(p) for p in init.get("plugins") or []]
+    bad_plugins = [n for n in plugin_names
+                   if n not in ALLOWED_PLUGINS or (n == "causely-skill" and arm != "B")]
     return {
         "report": result.get("result", ""),
         "result_subtype": result.get("subtype"),
@@ -396,9 +425,9 @@ def parse_stream(path: Path, arm: str) -> dict:
         "first_causely_call_position": first_causely,
         "leak_hits": {k: len(v) for k, v in leaks.items()},
         "leak_samples": {k: v[:5] for k, v in leaks.items()},
-        "lockdown": {"ok": not bad_tools and set(servers) == ARM_SERVERS[arm]
+        "lockdown": {"ok": not bad_tools and not bad_plugins and set(servers) == ARM_SERVERS[arm]
                      and all(v == "connected" for v in servers.values()),
-                     "unexpected_tools": bad_tools, "mcp_servers": servers,
+                     "unexpected_tools": bad_tools, "unexpected_plugins": bad_plugins, "mcp_servers": servers,
                      "skills": init.get("skills"), "plugins": init.get("plugins"),
                      "builtin_tools": [x for x in tools if not x.startswith("mcp__")]},
     }
@@ -450,9 +479,10 @@ def grade(fault: dict, report: str, model: str) -> dict:
         p = subprocess.run(
             ["claude", "--print", "--output-format", "json", "--model", model, "--tools", "",
              "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
-             "--disable-slash-commands", "--no-session-persistence", "--max-turns", "2",
+             "--settings", AGENT_SETTINGS, "--disable-slash-commands", "--no-session-persistence", "--max-turns", "2",
              "--json-schema", json.dumps(GRADE_SCHEMA), "--", prompt],
-            cwd=d, capture_output=True, text=True, timeout=300)
+            cwd=d, capture_output=True, text=True, timeout=300, env=agent_env(),
+            stdin=subprocess.DEVNULL)
     try:
         res = json.loads(p.stdout)
         out = res.get("structured_output") or json.loads(res.get("result", "{}"))
@@ -496,7 +526,8 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
         out.parent.mkdir(parents=True, exist_ok=True)
         fh = open(out, "w")
         procs[arm] = (subprocess.Popen(build_cmd(arm, prompt, args, mcp), cwd=work, stdout=fh,
-                                       stderr=subprocess.STDOUT, text=True), fh, out, work)
+                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
+                                       env=agent_env()), fh, out, work)
     log(f"   arms {','.join(procs)} started at +{minutes} min")
     for arm, (p, fh, _out, _w) in procs.items():
         try:
