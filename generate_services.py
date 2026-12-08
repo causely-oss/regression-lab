@@ -336,7 +336,17 @@ func (c *injectionConfig) set(latMs *int, errRate *float64) (int, float64) {
 \treturn c.LatencyMs, c.ErrorRate
 }
 
+// isLoopback reports whether the request originated inside the pod.
+func isLoopback(r *http.Request) bool {
+	a := r.RemoteAddr
+	return strings.HasPrefix(a, "127.") || strings.HasPrefix(a, "[::1]:")
+}
+
 func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
+\tif !isLoopback(r) {
+\t\thttp.NotFound(w, r)
+\t\treturn
+\t}
 \tswitch r.Method {
 \tcase http.MethodGet:
 \t\tjsonResponse(w, http.StatusOK, map[string]interface{}{"latency_ms": faultCfg.LatencyMs, "error_rate": faultCfg.ErrorRate})
@@ -405,7 +415,17 @@ func (c *injectionConfig) set(latMs *int, errRate *float64) (int, float64) {
 \treturn c.LatencyMs, c.ErrorRate
 }
 
+// isLoopback reports whether the request originated inside the pod.
+func isLoopback(r *http.Request) bool {
+	a := r.RemoteAddr
+	return strings.HasPrefix(a, "127.") || strings.HasPrefix(a, "[::1]:")
+}
+
 func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
+\tif !isLoopback(r) {
+\t\thttp.NotFound(w, r)
+\t\treturn
+\t}
 \tswitch r.Method {
 \tcase http.MethodGet:
 \t\tjsonResponse(w, http.StatusOK, map[string]interface{}{
@@ -424,10 +444,8 @@ func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
 \t\tif v := r.URL.Query().Get("pause_consumer"); v != "" {
 \t\t\tif v == "true" {
 \t\t\t\tatomic.StoreInt32(&consumerPaused, 1)
-\t\t\t\tlog.Printf("WARN: Kafka consumer PAUSED")
 \t\t\t} else if v == "false" {
 \t\t\t\tatomic.StoreInt32(&consumerPaused, 0)
-\t\t\t\tlog.Printf("WARN: Kafka consumer RESUMED")
 \t\t\t}
 \t\t}
 \t\tlatMs, errRate := faultCfg.set(latPtr, errPtr)
@@ -580,7 +598,7 @@ func main() {{
 \tshutdownTracer := initTracer()
 \tdefer shutdownTracer()
 \thandler := otelhttp.NewHandler(mux, serviceName, otelhttp.WithFilter(func(r *http.Request) bool {{
-\t\treturn r.URL.Path != "/metrics" && r.URL.Path != "/health"
+\t\treturn r.URL.Path != "/metrics" && r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/admin/")
 \t}}))
 \tlog.Printf("%s listening on %s", serviceName, listenAddr)
 \tlog.Fatal(http.ListenAndServe(listenAddr, handler))

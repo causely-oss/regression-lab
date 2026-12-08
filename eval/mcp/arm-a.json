@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "grafana": {
+      "command": "${MCP_GRAFANA_BIN}",
+      "args": ["-transport", "stdio", "-disable-write", "-disable-admin", "-disable-incident",
+               "-disable-oncall", "-disable-sift", "-disable-asserts", "-disable-rendering",
+               "-disable-annotations", "-disable-navigation"],
+      "env": {
+        "GRAFANA_URL": "${GRAFANA_URL}",
+        "GRAFANA_SERVICE_ACCOUNT_TOKEN": "${GRAFANA_SERVICE_ACCOUNT_TOKEN}",
+        "GRAFANA_USERNAME": "${GRAFANA_USERNAME}",
+        "GRAFANA_PASSWORD": "${GRAFANA_PASSWORD}"
+      }
+    },
+    "kubernetes": {
+      "command": "${K8S_MCP_BIN}",
+      "args": ["--config", "${K8S_MCP_CONFIG}"],
+      "env": {"KUBECONFIG": "${AGENT_KUBECONFIG}"}
+    }
+  }
+}

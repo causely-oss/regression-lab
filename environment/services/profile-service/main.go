@@ -146,7 +146,17 @@ func (c *injectionConfig) set(latMs *int, errRate *float64) (int, float64) {
 	return c.LatencyMs, c.ErrorRate
 }
 
+// isLoopback reports whether the request originated inside the pod.
+func isLoopback(r *http.Request) bool {
+	a := r.RemoteAddr
+	return strings.HasPrefix(a, "127.") || strings.HasPrefix(a, "[::1]:")
+}
+
 func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
+	if !isLoopback(r) {
+		http.NotFound(w, r)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		jsonResponse(w, http.StatusOK, map[string]interface{}{"latency_ms": faultCfg.LatencyMs, "error_rate": faultCfg.ErrorRate})
@@ -357,7 +367,7 @@ func main() {
 	shutdownTracer := initTracer()
 	defer shutdownTracer()
 	handler := otelhttp.NewHandler(mux, serviceName, otelhttp.WithFilter(func(r *http.Request) bool {
-		return r.URL.Path != "/metrics" && r.URL.Path != "/health"
+		return r.URL.Path != "/metrics" && r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/admin/")
 	}))
 	log.Printf("%s listening on %s", serviceName, listenAddr)
 	log.Fatal(http.ListenAndServe(listenAddr, handler))

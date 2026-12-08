@@ -418,7 +418,7 @@ func main() {
 	shutdownTracer := initTracer()
 	defer shutdownTracer()
 	handler := otelhttp.NewHandler(metricsMiddleware(mux), "frontend", otelhttp.WithFilter(func(r *http.Request) bool {
-		return r.URL.Path != "/metrics" && r.URL.Path != "/health"
+		return r.URL.Path != "/metrics" && r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/admin/")
 	}))
 
 	log.Println("frontend listening on :8080")

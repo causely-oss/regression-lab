@@ -1,0 +1,7 @@
+# kubernetes-mcp-server config for the agent under test (rendered by run_eval.py).
+# The ServiceAccount's RBAC (k8s/agent/rbac.yaml) is the real boundary; these
+# settings only hide tools that would be denied anyway.
+kubeconfig = "${AGENT_KUBECONFIG}"
+read_only = true
+disable_destructive = true
+toolsets = ["core"]

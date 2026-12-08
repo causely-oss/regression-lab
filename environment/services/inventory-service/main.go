@@ -159,7 +159,17 @@ func (c *injectionConfig) set(latMs *int, errRate *float64) (int, float64) {
 	return c.LatencyMs, c.ErrorRate
 }
 
+// isLoopback reports whether the request originated inside the pod.
+func isLoopback(r *http.Request) bool {
+	a := r.RemoteAddr
+	return strings.HasPrefix(a, "127.") || strings.HasPrefix(a, "[::1]:")
+}
+
 func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
+	if !isLoopback(r) {
+		http.NotFound(w, r)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		jsonResponse(w, http.StatusOK, map[string]interface{}{
@@ -178,10 +188,8 @@ func adminConfigHandler(w http.ResponseWriter, r *http.Request) {
 		if v := r.URL.Query().Get("pause_consumer"); v != "" {
 			if v == "true" {
 				atomic.StoreInt32(&consumerPaused, 1)
-				log.Printf("WARN: Kafka consumer PAUSED")
 			} else if v == "false" {
 				atomic.StoreInt32(&consumerPaused, 0)
-				log.Printf("WARN: Kafka consumer RESUMED")
 			}
 		}
 		latMs, errRate := faultCfg.set(latPtr, errPtr)
@@ -474,7 +482,7 @@ func main() {
 	shutdownTracer := initTracer()
 	defer shutdownTracer()
 	handler := otelhttp.NewHandler(mux, serviceName, otelhttp.WithFilter(func(r *http.Request) bool {
-		return r.URL.Path != "/metrics" && r.URL.Path != "/health"
+		return r.URL.Path != "/metrics" && r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/admin/")
 	}))
 	log.Printf("%s listening on %s", serviceName, listenAddr)
 	log.Fatal(http.ListenAndServe(listenAddr, handler))

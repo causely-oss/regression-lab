@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS payments (
 
 CREATE INDEX IF NOT EXISTS idx_payments_checkout_id ON payments(checkout_id);
 
--- Control table used by inject/restore scripts
+-- Runtime settings
 CREATE TABLE IF NOT EXISTS system_config (
     key   VARCHAR(50) PRIMARY KEY,
     value VARCHAR(100) NOT NULL
