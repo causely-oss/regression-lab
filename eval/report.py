@@ -5,7 +5,10 @@
 Grades come from run_eval.py's blind grader (Correct / Partial / Wrong); there
 is no interactive scoring any more.
 
-Usage: python eval/report.py eval/results/ledger_<run>.jsonl
+Usage: python eval/report.py eval/results/ledger_<run>.jsonl [more ledgers ...]
+
+Several ledgers (e.g. one per cluster when the faults are split) are merged
+into one table.
 """
 import json
 import sys
@@ -14,7 +17,11 @@ from statistics import mean
 
 
 def main() -> None:
-    rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+    if len(sys.argv) < 2:
+        raise SystemExit(__doc__)
+    rows = [json.loads(l) for path in sys.argv[1:] for l in open(path) if l.strip()]
+    clusters = sorted({r.get("cluster", "?") for r in rows})
+    print(f"ledgers: {len(sys.argv) - 1}  rows: {len(rows)}  clusters: {', '.join(clusters)}\n")
     errors = [r for r in rows if r.get("error")]
     rows = [r for r in rows if not r.get("error")]
     groups = defaultdict(list)

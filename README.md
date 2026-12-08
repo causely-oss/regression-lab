@@ -589,9 +589,9 @@ Per (fault, rep) the harness resets every toggle and regression without restarti
 python eval/run_eval.py --dry-run
 
 # kind example (Grafana/Prometheus port-forwarded from the lgtm pod)
-kubectl -n lgtm port-forward svc/lgtm 3000:3000 9090:9090 &
+kubectl --context kind-<name> -n lgtm port-forward svc/lgtm 3000:3000 9090:9090 &
 GRAFANA_USERNAME=admin GRAFANA_PASSWORD=admin \
-python eval/run_eval.py --kube-context kind-rca-main --kind-cluster rca-main \
+python eval/run_eval.py --kube-context kind-<name> --kind-cluster <name> \
   --faults toggle-db-latency,regression-billing-timeout --reps 3 --model claude-sonnet-5-5
 
 python eval/report.py eval/results/ledger_<run>.jsonl
@@ -602,6 +602,10 @@ Flags: `--model`, `--start-delay-min`, `--max-turns` (same cap for both arms), `
 ### kind
 
 `k8s/kind/build-load.sh` builds every image from the checkout (tag `build-<sha>`) and loads it into kind; `k8s/kind/deploy.sh` applies the stack with those images, sends traces/metrics/logs to a `grafana/otel-lgtm` pod in namespace `lgtm` and to the Causely mediator in namespace `causely`, and applies the agent RBAC.
+
+### Several clusters on one Causely tenant
+
+To shorten a full pass, give each of several kind clusters a disjoint `--faults` list and run them at the same time; they may all report to the same Causely tenant. `--cluster` (default: `--kind-cluster`) scopes the prompts, the Causely snapshot and the baseline gate to that cluster, so arm B does not read faults running elsewhere, and each ledger row records its `cluster`. Write one ledger per cluster (`--ledger`) and merge them with `python eval/report.py <ledger> [<ledger> ...]`. Use the same commit, `--model`, `--start-delay-min` and `--max-turns` everywhere.
 
 ---
 

@@ -146,10 +146,24 @@ data:
             statements:
               - replace_pattern(name, "\\?.*", "")
               - set(span.attributes["http.route"], span.attributes["url.path"]) where span.attributes["http.route"] == nil and span.attributes["url.path"] != nil
+              # Template IDs in request paths (/cart/user-42 -> /cart/{user}). Raw IDs make every
+              # user/product its own HTTP path entity with a trickle of traffic, and Causely raises
+              # spurious per-path diagnoses on that noise. Traces only: relabelling the Prometheus
+              # 'endpoint' label would merge counters into colliding series (needs a code change).
+              - replace_pattern(span.attributes["http.route"], "/user-[0-9]+", "/{user}")
+              - replace_pattern(span.attributes["http.route"], "/prod-[0-9]+", "/{product}")
+              - replace_pattern(span.attributes["url.path"], "/user-[0-9]+", "/{user}")
+              - replace_pattern(span.attributes["url.path"], "/prod-[0-9]+", "/{product}")
               - set(span.attributes["http.method"], span.attributes["http.request.method"]) where span.attributes["http.method"] == nil and span.attributes["http.request.method"] != nil
               - set(span.attributes["http.status_code"], span.attributes["http.response.status_code"]) where span.attributes["http.status_code"] == nil and span.attributes["http.response.status_code"] != nil
               - set(span.attributes["http.target"], span.attributes["url.path"]) where span.attributes["http.target"] == nil and span.attributes["url.path"] != nil
               - set(span.attributes["http.url"], Concat(["http://", resource.attributes["service.name"], span.attributes["url.path"]], "")) where span.kind == SPAN_KIND_SERVER and span.attributes["http.url"] == nil and span.attributes["url.path"] != nil and resource.attributes["service.name"] != nil
+              - replace_pattern(span.attributes["http.target"], "/user-[0-9]+", "/{user}")
+              - replace_pattern(span.attributes["http.target"], "/prod-[0-9]+", "/{product}")
+              - replace_pattern(span.attributes["http.url"], "/user-[0-9]+", "/{user}")
+              - replace_pattern(span.attributes["http.url"], "/prod-[0-9]+", "/{product}")
+              - replace_pattern(span.attributes["url.full"], "/user-[0-9]+", "/{user}")
+              - replace_pattern(span.attributes["url.full"], "/prod-[0-9]+", "/{product}")
               - set(span.name, Concat([span.attributes["http.method"], span.attributes["http.route"]], " ")) where span.kind == SPAN_KIND_SERVER and span.attributes["http.method"] != nil and span.attributes["http.route"] != nil
       transform/spanmetrics:
         error_mode: ignore
