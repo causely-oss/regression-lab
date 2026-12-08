@@ -1,0 +1,266 @@
+# kind overlay for k8s/06-otel-collector.yaml (applied after it by
+# k8s/kind/deploy.sh). For a single-node kind cluster with:
+#   * grafana/otel-lgtm in namespace lgtm  (Grafana + Prometheus + Loki + Tempo)
+#   * the Causely agent/mediator in namespace causely
+# Traces  -> lgtm (Tempo) + mediator.causely
+# Metrics -> lgtm (Prometheus, every annotated pod incl. exporters, with
+#            job/namespace/pod labels) + mediator.causely (same filtered set as base)
+# Logs    -> lgtm (Loki) from /var/log/pods for this namespace only
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector
+  namespace: scenario-01
+data:
+  relay.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+      prometheus:
+        config:
+          scrape_configs:
+            - job_name: apps
+              scrape_interval: 15s
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [scenario-01]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+                  action: keep
+                  regex: "true"
+                - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+                  action: replace
+                  regex: ([^:]+)(?::[0-9]+)?;([0-9]+)
+                  replacement: $1:$2
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_namespace]
+                  target_label: k8s.namespace.name
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: k8s.pod.name
+                - source_labels: [__meta_kubernetes_pod_label_app]
+                  target_label: service.name
+                - source_labels: [__meta_kubernetes_pod_label_app]
+                  target_label: job
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "http_requests_total|http_request_duration_seconds(_.*)?"
+                  action: keep
+      prometheus/all:
+        config:
+          scrape_configs:
+            - job_name: pods
+              scrape_interval: 15s
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [scenario-01]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+                  action: keep
+                  regex: "true"
+                - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+                  action: replace
+                  regex: ([^:]+)(?::[0-9]+)?;([0-9]+)
+                  replacement: $1:$2
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_namespace]
+                  target_label: namespace
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: pod
+                - source_labels: [__meta_kubernetes_pod_label_app]
+                  target_label: job
+      filelog:
+        include: [/var/log/pods/scenario-01_*/*/*.log]
+        exclude: [/var/log/pods/scenario-01_otel-collector-*/*/*.log]
+        start_at: end
+        include_file_path: true
+        operators:
+          - type: container
+            id: container-parser
+    connectors:
+      span_metrics:
+        histogram:
+          unit: s
+          explicit:
+            buckets: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]
+        dimensions:
+          - name: http.method
+          - name: http.status_code
+          - name: http.route
+          - name: http.request.method
+          - name: http.response.status_code
+        exclude_dimensions: [collector.instance.id]
+    processors:
+      batch/traces:
+        timeout: 1s
+      batch/metrics:
+        timeout: 5s
+      batch/logs:
+        timeout: 2s
+      filter:
+        error_mode: ignore
+        traces:
+          span:
+            - kind.string == "Internal"
+      k8sattributes:
+        auth_type: serviceAccount
+        passthrough: false
+        extract:
+          metadata:
+            - k8s.pod.name
+            - k8s.pod.uid
+            - k8s.deployment.name
+            - k8s.namespace.name
+            - k8s.node.name
+            - k8s.pod.start_time
+            - k8s.container.name
+        pod_association:
+          - sources:
+              - from: resource_attribute
+                name: k8s.pod.ip
+          - sources:
+              - from: resource_attribute
+                name: k8s.pod.uid
+          - sources:
+              - from: connection
+      resource:
+        attributes:
+          - action: insert
+            from_attribute: k8s.pod.uid
+            key: service.instance.id
+          - action: insert
+            key: service.namespace
+            value: scenario-01
+          - action: insert
+            key: service.version
+            value: "1.0.0"
+      transform:
+        error_mode: ignore
+        trace_statements:
+          - context: span
+            statements:
+              - replace_pattern(name, "\\?.*", "")
+              - set(span.attributes["http.route"], span.attributes["url.path"]) where span.attributes["http.route"] == nil and span.attributes["url.path"] != nil
+              - set(span.attributes["http.method"], span.attributes["http.request.method"]) where span.attributes["http.method"] == nil and span.attributes["http.request.method"] != nil
+              - set(span.attributes["http.status_code"], span.attributes["http.response.status_code"]) where span.attributes["http.status_code"] == nil and span.attributes["http.response.status_code"] != nil
+              - set(span.attributes["http.target"], span.attributes["url.path"]) where span.attributes["http.target"] == nil and span.attributes["url.path"] != nil
+              - set(span.attributes["http.url"], Concat(["http://", resource.attributes["service.name"], span.attributes["url.path"]], "")) where span.kind == SPAN_KIND_SERVER and span.attributes["http.url"] == nil and span.attributes["url.path"] != nil and resource.attributes["service.name"] != nil
+              - set(span.name, Concat([span.attributes["http.method"], span.attributes["http.route"]], " ")) where span.kind == SPAN_KIND_SERVER and span.attributes["http.method"] != nil and span.attributes["http.route"] != nil
+      transform/spanmetrics:
+        error_mode: ignore
+        metric_statements:
+          - context: metric
+            statements:
+              - set(name, "http.server.request.duration") where name == "duration" or name == "traces.span.metrics.duration"
+              - set(name, "http.server.request.calls") where name == "calls" or name == "traces.span.metrics.calls"
+      transform/logs:
+        error_mode: ignore
+        log_statements:
+          - context: resource
+            statements:
+              - set(attributes["service.name"], attributes["k8s.container.name"]) where attributes["k8s.container.name"] != nil
+              - set(attributes["service.namespace"], "scenario-01")
+    exporters:
+      otlp/lgtm:
+        endpoint: lgtm.lgtm:4317
+        tls:
+          insecure: true
+      otlp/causely:
+        endpoint: mediator.causely:4317
+        timeout: 10s
+        tls:
+          insecure: true
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [filter, k8sattributes, resource, transform, batch/traces]
+          exporters: [otlp/lgtm, otlp/causely, span_metrics]
+        metrics/causely:
+          receivers: [otlp, span_metrics, prometheus]
+          processors: [k8sattributes, transform/spanmetrics, batch/metrics]
+          exporters: [otlp/causely]
+        metrics/lgtm:
+          receivers: [prometheus/all, otlp]
+          processors: [batch/metrics]
+          exporters: [otlp/lgtm]
+        logs:
+          receivers: [filelog]
+          processors: [transform/logs, batch/logs]
+          exporters: [otlp/lgtm]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: scenario-01
+  labels:
+    app: otel-collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+    spec:
+      serviceAccountName: otel-collector
+      containers:
+        - name: otel-collector
+          image: otel/opentelemetry-collector-contrib:0.156.0
+          args:
+            - --config=/conf/relay.yaml
+          securityContext:
+            runAsUser: 0
+          ports:
+            - name: otlp
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: health
+              containerPort: 13133
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+              readOnly: true
+            - name: podlogs
+              mountPath: /var/log/pods
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 10
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector
+            items:
+              - key: relay.yaml
+                path: relay.yaml
+        - name: podlogs
+          hostPath:
+            path: /var/log/pods
+            type: Directory

@@ -208,7 +208,7 @@ kubectl cluster-info --context kind-scenario-01
 
 ### 1. Build service images
 
-All 36 Go services use multi-stage Docker builds (`golang:1.25-alpine` → `alpine:3.19`)
+All 36 Go services use multi-stage Docker builds (`golang:1.26-alpine` → `alpine:3.19`)
 and need their images built and made available to your cluster.
 
 Images are pushed to `docker.io/causely-oss/<service>:v1` by default. To use a different
@@ -655,7 +655,7 @@ Fault injection and restore are handled automatically by the runner between prom
 | Kafka | `github.com/IBM/sarama` |
 | Redis | `github.com/redis/go-redis/v9` |
 | PostgreSQL | `github.com/jackc/pgx/v5` |
-| Container images | Multi-stage: `golang:1.25-alpine` → `alpine:3.19` |
+| Container images | Multi-stage: `golang:1.26-alpine` → `alpine:3.19` |
 | Service generator | `generate_services.py` (generates Go code for 32 of 36 services) |
 | Load generator | Python 3 + aiohttp |
 

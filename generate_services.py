@@ -110,7 +110,7 @@ def gen_go_mod(svc_name, needs_kafka, needs_redis):
 
 def gen_dockerfile(svc_name, port):
     return textwrap.dedent(f"""\
-    FROM golang:1.25-alpine AS builder
+    FROM golang:1.26-alpine AS builder
     WORKDIR /app
     COPY go.mod ./
     COPY main.go .
