@@ -231,7 +231,7 @@ class Env:
         """Wait for all pods Ready and no firing alert. With causely_recent (a
         callable returning the active Causely diagnoses arm B would count as
         recent), also wait until it returns none."""
-        t0 = time.time()
+        t0 = last_log = time.time()
         diags: list = []
         while True:
             ready, bad = self.pods_ready()
@@ -243,6 +243,12 @@ class Env:
             if time.time() - t0 > timeout_s:
                 return {"clean": False, "waited_s": round(time.time() - t0),
                         "not_ready": bad[:20], "firing": firing, "causely_recent": diags}
+            if time.time() - last_log >= 120:
+                last_log = time.time()
+                why = (f"not ready: {bad[:5]}" if not ready else f"firing: {firing}" if firing
+                       else "causely: " + "; ".join(f"{d.get('name')} on {d.get('entity')} since {d.get('started_at')}"
+                                                    for d in diags))
+                log(f"   waiting for clean baseline ({round(time.time() - t0)}s) - {why}")
             time.sleep(30 if diags else 20)
 
     def reset(self) -> None:
@@ -616,7 +622,7 @@ def main() -> None:
     ap.add_argument("--grafana-mcp-bin")
     ap.add_argument("--k8s-mcp-bin")
     ap.add_argument("--npx-bin")
-    ap.add_argument("--baseline-timeout-min", type=float, default=45,
+    ap.add_argument("--baseline-timeout-min", type=float, default=60,
                     help="max wait for a clean baseline (pods Ready, no alert, no recent Causely diagnosis)")
     ap.add_argument("--no-causely-gate", dest="causely_gate", action="store_false",
                     help="don't wait for recent Causely diagnoses to clear before injecting")
