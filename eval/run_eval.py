@@ -278,14 +278,18 @@ class Mcp:
         for d in diags:
             ent = d.get("entity") or {}
             ent_name = ent.get("name") if isinstance(ent, dict) else str(ent)
+            # HTTP-path / container entities name the path; their owner is a label.
+            owner = ((ent.get("labels") or {}).get("causely.ai/service-name", "") if isinstance(ent, dict) else "")
+            owner = owner.split("/")[-1]
             started = d.get("started_at") or d.get("startedAt") or ""
             try:
                 recent = datetime.fromisoformat(started.replace("Z", "+00:00")) >= cutoff
             except ValueError:
                 recent = None
-            out.append({"id": d.get("id"), "name": d.get("name"), "entity": ent_name,
+            out.append({"id": d.get("id"), "name": d.get("name"), "entity": ent_name, "service": owner,
                         "severity": d.get("severity"), "started_at": started, "last_60m": recent,
-                        "matches_ground_truth": bool(ent_name and re.search(detect_re, ent_name, re.I))})
+                        "matches_ground_truth": any(x and re.search(detect_re, x, re.I)
+                                                    for x in (ent_name, owner))})
         return {"count": len(out), "diagnoses": out,
                 "any_match": any(x["matches_ground_truth"] for x in out)}
 
