@@ -12,10 +12,12 @@ WebSearch), no user/project settings, from an empty temp directory, so the
 agent can reach the platform only through those MCP servers and cannot read
 this repo, the inject scripts or kubectl.
 
-Per (fault, rep): restore everything -> wait for all pods Ready and no firing
-alerts -> inject -> wait --start-delay-min -> snapshot Causely diagnoses ->
-start both arms together with the identical prompt -> restore and confirm ->
-grade each report blind -> append one ledger row per arm.
+Per (fault, rep): reset every toggle and regression (no rollout restarts) ->
+wait for all pods Ready, no firing alerts and no active Causely diagnosis that
+would fall inside arm B's 60-minute window -> inject -> wait --start-delay-min
+-> snapshot Causely diagnoses -> start both arms together with the identical
+prompt -> restore, reset and confirm -> grade each report blind -> append one
+ledger row per arm.
 
 Prerequisites (operator machine):
   * admin kubectl context for the cluster (--kube-context)
@@ -64,10 +66,13 @@ PLATFORM = (
     "Use tools systematically: identify what is unhealthy first, then trace to root cause.\n"
     "End with: root cause, evidence, and remediation recommendation."
 )
+# The window arm B is told to read Causely diagnoses in (see FIRST_STEP["B"]).
+CAUSELY_WINDOW_MIN = 60
+
 FIRST_STEP = {
     "A": "Start with the reported symptom and trace its dependencies.",
     "B": (f"Start with Causely: get the active diagnoses in the '{NAMESPACE}' namespace that started "
-          "in the last 60 minutes, take the one related to the reported symptom as your leading "
+          f"in the last {CAUSELY_WINDOW_MIN} minutes, take the one related to the reported symptom as your leading "
           "hypothesis, then verify it with Kubernetes and Grafana before you answer. If Causely has "
           "nothing relevant, start with the reported symptom and trace its dependencies."),
 }
@@ -222,20 +227,35 @@ class Env:
             pass
         return out
 
-    def wait_clean(self, timeout_s: int) -> dict:
-        t0 = time.time()
+    def wait_clean(self, timeout_s: int, causely_recent=None) -> dict:
+        """Wait for all pods Ready and no firing alert. With causely_recent (a
+        callable returning the active Causely diagnoses arm B would count as
+        recent), also wait until it returns none."""
+        t0 = last_log = time.time()
+        diags: list = []
         while True:
             ready, bad = self.pods_ready()
             firing = self.firing() if ready else {}
-            if ready and not firing:
+            if ready and not firing and causely_recent:
+                diags = causely_recent()
+            if ready and not firing and not diags:
                 return {"clean": True, "waited_s": round(time.time() - t0)}
             if time.time() - t0 > timeout_s:
                 return {"clean": False, "waited_s": round(time.time() - t0),
-                        "not_ready": bad[:20], "firing": firing}
-            time.sleep(20)
+                        "not_ready": bad[:20], "firing": firing, "causely_recent": diags}
+            if time.time() - last_log >= 120:
+                last_log = time.time()
+                why = (f"not ready: {bad[:5]}" if not ready else f"firing: {firing}" if firing
+                       else "causely: " + "; ".join(f"{d.get('name')} on {d.get('entity')} since {d.get('started_at')}"
+                                                    for d in diags))
+                log(f"   waiting for clean baseline ({round(time.time() - t0)}s) - {why}")
+            time.sleep(30 if diags else 20)
 
-    def restore_all(self) -> None:
-        sh("bash inject/restore_all.sh", self.env, timeout=900)
+    def reset(self) -> None:
+        """Reset every runtime toggle on every pod and roll back any regression.
+        No rollout restarts: a fresh rollout of 11 services is visible to the
+        agent (restartedAt, pod ages) and reads as a red herring."""
+        sh("RESTART=0 bash inject/restore_all.sh", self.env, timeout=900)
         state = RUNTIME / "regression"
         if state.exists():
             for f in state.glob("*.json"):
@@ -283,6 +303,23 @@ class Mcp:
             self.paths[arm] = p
         self.causely_server = json.loads(self.paths["B"].read_text())["mcpServers"]["causely"]
 
+    def causely_recent(self, minutes: float) -> list:
+        """Read-only: active diagnoses in the namespace that started within the
+        last `minutes`. A read error counts as not clean (fail closed)."""
+        snap = self.causely_snapshot("^$")
+        if "diagnoses" not in snap:
+            return [{"error": snap.get("error") or "unparseable get_diagnoses result"}]
+        cutoff = now() - timedelta(minutes=minutes)
+        out = []
+        for d in snap["diagnoses"]:
+            try:
+                started = datetime.fromisoformat(d["started_at"].replace("Z", "+00:00"))
+            except (ValueError, AttributeError):
+                started = None
+            if started is None or started >= cutoff:
+                out.append({k: d[k] for k in ("name", "entity", "service", "started_at")})
+        return out
+
     def causely_snapshot(self, detect_re: str) -> dict:
         """Read-only: active diagnoses in the namespace, as Causely sees them now."""
         try:
@@ -299,7 +336,7 @@ class Mcp:
         except json.JSONDecodeError:
             return {"raw": raw[:4000]}
         diags = data.get("diagnoses", data if isinstance(data, list) else [])
-        cutoff = now() - timedelta(minutes=60)
+        cutoff = now() - timedelta(minutes=CAUSELY_WINDOW_MIN)
         out = []
         for d in diags:
             ent = d.get("entity") or {}
@@ -497,9 +534,14 @@ def grade(fault: dict, report: str, model: str) -> dict:
 
 def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledger: Path, run_id: str) -> None:
     prompt = f"{fault['prompt'].strip()} {closing}"
-    log(f"== {fault['id']} rep {rep}: restore_all + wait for clean baseline")
-    env.restore_all()
-    baseline = env.wait_clean(args.baseline_timeout_min * 60)
+    log(f"== {fault['id']} rep {rep}: reset + wait for clean baseline")
+    env.reset()
+    # Arm B is told to read diagnoses that started in the last CAUSELY_WINDOW_MIN
+    # minutes, start_delay_min after injection. Anything still active that
+    # started inside that window must not predate the injection.
+    gate_min = CAUSELY_WINDOW_MIN - args.start_delay_min
+    gate = (lambda: mcp.causely_recent(gate_min)) if args.causely_gate and gate_min > 0 else None
+    baseline = env.wait_clean(args.baseline_timeout_min * 60, causely_recent=gate)
     log(f"   baseline: {baseline}")
     if not baseline["clean"] and not args.allow_dirty_baseline:
         row = {"run_id": run_id, "fault": fault["id"], "tier": fault["tier"], "rep": rep,
@@ -538,6 +580,7 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
 
     log(f"   restore: {fault['restore'].strip()}")
     sh(fault["restore"], env.env, timeout=900)
+    env.reset()   # the per-fault restore scripts reach one pod (deploy/<svc>); reset covers all
     restored = env.wait_clean(args.baseline_timeout_min * 60)
     log(f"   restore confirmed: {restored['clean']}")
 
@@ -579,7 +622,10 @@ def main() -> None:
     ap.add_argument("--grafana-mcp-bin")
     ap.add_argument("--k8s-mcp-bin")
     ap.add_argument("--npx-bin")
-    ap.add_argument("--baseline-timeout-min", type=float, default=15)
+    ap.add_argument("--baseline-timeout-min", type=float, default=60,
+                    help="max wait for a clean baseline (pods Ready, no alert, no recent Causely diagnosis)")
+    ap.add_argument("--no-causely-gate", dest="causely_gate", action="store_false",
+                    help="don't wait for recent Causely diagnoses to clear before injecting")
     ap.add_argument("--session-timeout-min", type=float, default=45)
     ap.add_argument("--allow-dirty-baseline", action="store_true")
     ap.add_argument("--no-grade", action="store_true")
@@ -621,8 +667,8 @@ def main() -> None:
             for f in faults:
                 run_one(f, rep, args, env, mcp, closing, ledger, run_id)
     finally:
-        log("final restore_all")
-        env.restore_all()
+        log("final reset")
+        env.reset()
     log(f"done: {ledger}")
 
 

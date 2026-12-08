@@ -430,7 +430,8 @@ All injections are independent — run one at a time with load active. Each has 
 
 **Restore everything at once:**
 ```bash
-bash inject/restore_all.sh
+bash inject/restore_all.sh              # reset every toggle, then restart the injectable services
+RESTART=0 bash inject/restore_all.sh    # reset every toggle only (what the eval harness uses)
 ```
 
 ### Scenario 0: DB Latency Spike (default)
@@ -581,7 +582,7 @@ The agent has **no built-in tools** (no Bash, Read, Write, Edit, Glob, Grep, Web
 
 Faults, prompts and ground truth live in `eval/prompts.yaml`: 9 runtime toggles, 3 code/config regressions (deployed from their neutral branches by `eval/regression.sh`) and 2 healthy controls. Prompts describe only the user-facing symptom.
 
-Per (fault, rep) the harness restores everything, waits for all pods Ready and no firing alerts, injects, waits `--start-delay-min` (default 15), snapshots Causely's active diagnoses (read-only), runs both arms, restores and confirms, grades each report blind (a separate model call that sees only the ground truth and the report's Root cause and Fix), scans every tool result for leak strings, and appends one row per arm to `eval/results/ledger_<run>.jsonl`.
+Per (fault, rep) the harness resets every toggle and regression without restarting anything (`RESTART=0 bash inject/restore_all.sh`; a fresh rollout would be visible to the agent), waits for all pods Ready, no firing alerts and no active Causely diagnosis that started inside the window arm B will read (60 minutes minus `--start-delay-min`; skip with `--no-causely-gate`), injects, waits `--start-delay-min` (default 15), snapshots Causely's active diagnoses (read-only), runs both arms, restores and confirms, grades each report blind (a separate model call that sees only the ground truth and the report's Root cause and Fix), scans every tool result for leak strings, and appends one row per arm to `eval/results/ledger_<run>.jsonl`.
 
 ```bash
 # prompts and commands only

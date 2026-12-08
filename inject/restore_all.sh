@@ -5,7 +5,11 @@
 # Restores ALL services to baseline. Run this to clean up after any injection.
 #
 # Usage:
-#   bash inject/restore_all.sh
+#   bash inject/restore_all.sh              reset every toggle, then restart the
+#                                           injectable services (clean p95 graphs)
+#   RESTART=0 bash inject/restore_all.sh    reset every toggle, no restarts
+#                                           (what eval/run_eval.py uses: a fresh
+#                                           rollout would be visible to the agent)
 
 set -euo pipefail
 
@@ -63,6 +67,11 @@ kubectl exec -n "$NAMESPACE" deploy/redis -- redis-cli CONFIG SET maxmemory-poli
 # Restart all injectable services to reset Prometheus histogram counters.
 # Without this, stale slow-request data from the inject period skews p95
 # metrics in Grafana even after latency is cleared.
+if [ "${RESTART:-1}" = "0" ]; then
+  echo ""
+  echo "=== All toggles reset (no restarts) ==="
+  exit 0
+fi
 echo ""
 echo "  → restarting services to reset Prometheus histogram counters..."
 INJECTABLE_SERVICES="checkout inventory-service orders-service search-service ranking-service external-payment-api discount-service recommendation-service billing-service payment-adapter payments-api"
