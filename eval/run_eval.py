@@ -78,6 +78,14 @@ ARM_SERVERS = {"A": {"grafana", "kubernetes"}, "B": {"grafana", "kubernetes", "c
 DENY_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch",
               "NotebookEdit", "Agent", "Task"]
 
+# Causely MCP tools that change the tenant. The benchmark must never write to
+# it, so arm B gets only the read tools.
+CAUSELY_WRITE_TOOLS = ["set_service_tier", "clear_service_tier", "ignore_issue", "unignore_issue",
+                       "create_snapshot", "delete_snapshot", "create_threshold_configuration",
+                       "update_threshold_configuration", "delete_threshold_configuration",
+                       "submit_feedback", "generate_ticket"]
+DENY_TOOLS += [f"mcp__causely__{t}" for t in CAUSELY_WRITE_TOOLS]
+
 # Strings that would tell the agent the fault is synthetic. The namespace name
 # itself ("scenario-01") is given to both arms and is excluded; any other
 # scenario number (or scenario-01-<suffix>) counts.
@@ -367,7 +375,7 @@ def parse_stream(path: Path, arm: str) -> dict:
     first_causely = next((i + 1 for i, c in enumerate(calls) if c["server"] == "causely"), None)
     # Lockdown check: only MCP tools from this arm's servers may be present.
     tools = init.get("tools", [])
-    bad_tools = [x for x in tools if server_of(x) not in ARM_SERVERS[arm]]
+    bad_tools = [x for x in tools if server_of(x) not in ARM_SERVERS[arm] or x in DENY_TOOLS]
     servers = {s.get("name"): s.get("status") for s in init.get("mcp_servers", [])}
     return {
         "report": result.get("result", ""),
