@@ -605,6 +605,8 @@ Flags: `--model`, `--start-delay-min`, `--max-turns` (same cap for both arms), `
 
 `k8s/kind/build-load.sh` builds every image from the checkout (tag `build-<sha>`) and loads it into kind; `k8s/kind/deploy.sh` applies the stack with those images, sends traces/metrics/logs to a `grafana/otel-lgtm` pod in namespace `lgtm` and to the Causely mediator in namespace `causely`, and applies the agent RBAC.
 
+Causely issues stay open for at least a day after their diagnoses end, so a fault's leftover issue shows up in the service summaries arm B reads during later faults on the same cluster. `--ignore-stale-issues` ignores those (open issues in the namespace on `--cluster` whose primary diagnosis has ended) after the baseline gate and before injecting, waits until Causely stops listing them, records them in the ledger row as `ignored_issues`, and unignores them after the arms finish. It **writes to the Causely tenant** and needs a key with the Developer or Admin role, so it is off by default. Unignoring clears the ignore, but an issue's severity can stay `Hidden` until Causely recomputes it.
+
 ### Several clusters on one Causely tenant
 
 To shorten a full pass, give each of several kind clusters a disjoint `--faults` list and run them at the same time; they may all report to the same Causely tenant. `--cluster` (default: `--kind-cluster`) scopes the prompts, the Causely snapshot and the baseline gate to that cluster, so arm B does not read faults running elsewhere, and each ledger row records its `cluster`. Write one ledger per cluster (`--ledger`) and merge them with `python eval/report.py <ledger> [<ledger> ...]`. Use the same commit, `--model`, `--start-delay-min` and `--max-turns` everywhere.
