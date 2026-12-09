@@ -66,6 +66,10 @@ CAUSELY_WINDOW_MIN = 60
 # ends after ~2 min as the next starts), so there is always a fresh one; the
 # gate is there for leftovers of earlier faults, which last much longer.
 CAUSELY_GATE_MIN_AGE_MIN = 5
+# --ignore-stale-issues: how long an ignore takes to reach Causely's read tools,
+# and the extra time an ignore outlives the run so it lapses even if we crash.
+IGNORE_PROPAGATE_TIMEOUT_S = 300
+IGNORE_MARGIN_MIN = 30
 
 
 # Several clusters can report to one Causely tenant, all with a 'scenario-01'
@@ -364,6 +368,87 @@ class Mcp:
                 out.append({k: d[k] for k in ("name", "entity", "service", "started_at")})
         return out
 
+    def _causely(self, tool: str, arguments: dict) -> dict:
+        """One Causely MCP call; returns the parsed JSON result or {"error": ...}."""
+        try:
+            c = mcp_client.from_config(self.causely_server)
+            try:
+                res = c.call(tool, arguments)
+            finally:
+                c.close()
+        except Exception as e:  # noqa: BLE001
+            return {"error": str(e)}
+        raw = mcp_client.text_of(res)
+        if isinstance(res, dict) and res.get("isError"):
+            return {"error": raw[:500]}
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"error": f"unparseable {tool} result: {raw[:300]}"}
+
+    def open_issues(self) -> list | dict:
+        """Read-only: active Causely issues in the namespace on this cluster."""
+        out, cursor = [], None
+        while True:
+            a = {"namespace_names": [NAMESPACE], "cluster_names": [self.args.cluster], "active_only": True}
+            if cursor:
+                a["cursor"] = cursor
+            data = self._causely("get_issues", a)
+            if "error" in data:
+                return data
+            out += data.get("issues", [])
+            cursor = data.get("next_cursor")
+            if not cursor:
+                return out
+
+    def ignore_stale_issues(self, minutes: float) -> list:
+        """WRITES to the Causely tenant. Ignores, for `minutes`, every open issue in
+        the namespace on this cluster whose primary diagnosis has ended: leftovers
+        from earlier faults that stay open for a day and show up in every service
+        summary arm B reads. Issues with a live diagnosis are left alone (the
+        baseline gate handles those). Waits until get_issues stops listing them.
+        Returns what it ignored, for the ledger and for unignore_issues()."""
+        issues = self.open_issues()
+        if isinstance(issues, dict):
+            log(f"   ignore-stale-issues: could not list issues: {issues['error']}")
+            return []
+        until = (now() + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        done = []
+        for i in issues:
+            pd = i.get("primary_diagnosis") or {}
+            if not pd.get("ended_at"):
+                continue
+            r = self._causely("ignore_issue", {"issue_id": i["id"], "until": until})
+            entry = {"id": i["id"], "name": i.get("name"), "entity": (i.get("entity") or {}).get("name"),
+                     "diagnosis_ended_at": pd.get("ended_at"), "until": until}
+            if "error" in r:
+                entry["error"] = r["error"]
+            done.append(entry)
+        ids = {d["id"] for d in done if "error" not in d}
+        log(f"   ignore-stale-issues: ignored {len(ids)} of {len(issues)} open issue(s) until {until}")
+        deadline = time.time() + IGNORE_PROPAGATE_TIMEOUT_S
+        while ids and time.time() < deadline:
+            time.sleep(15)
+            listed = self.open_issues()
+            if isinstance(listed, list) and not ids & {i["id"] for i in listed}:
+                break
+        else:
+            if ids:
+                log("   ignore-stale-issues: still listed after "
+                    f"{IGNORE_PROPAGATE_TIMEOUT_S}s; continuing (they lapse at {until})")
+        return done
+
+    def unignore_issues(self, ignored: list) -> None:
+        """WRITES: remove the ignores ignore_stale_issues() set. Observed: this
+        clears the ignore, but the issue's severity can stay "Hidden" (and out of
+        get_issues) until Causely recomputes it; the issues are stale anyway."""
+        for d in ignored:
+            if "error" in d:
+                continue
+            r = self._causely("unignore_issue", {"issue_id": d["id"]})
+            if "error" in r:
+                log(f"   unignore {d['id']} failed: {r['error']} (it lapses at {d['until']})")
+
     def causely_snapshot(self, detect_re: str) -> dict:
         """Read-only: active diagnoses in the namespace on this cluster, as Causely sees them now."""
         try:
@@ -596,6 +681,19 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
             f.write(json.dumps(row) + "\n")
         return
 
+    ignored = []
+    if args.ignore_stale_issues:
+        ignored = mcp.ignore_stale_issues(args.start_delay_min + args.session_timeout_min + IGNORE_MARGIN_MIN)
+    try:
+        _inject_and_run(fault, rep, args, env, mcp, prompt, ledger, run_id, baseline, ignored)
+    finally:
+        if ignored:
+            mcp.unignore_issues(ignored)
+            log(f"   unignored {len(ignored)} issue(s)")
+
+
+def _inject_and_run(fault: dict, rep: int, args, env: Env, mcp: Mcp, prompt: str, ledger: Path,
+                    run_id: str, baseline: dict, ignored: list) -> None:
     log(f"   inject: {fault['inject'].strip()}")
     inj = sh(fault["inject"], env.env, timeout=900)
     injected_at = now()
@@ -646,7 +744,7 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
             "injected_at": injected_at.isoformat(), "started_at": started_at.isoformat(),
             "minutes_from_injection": minutes, "prompt": prompt,
             "baseline": baseline, "restore_confirmed": restored,
-            "causely_snapshot": snapshot,
+            "causely_snapshot": snapshot, "ignored_issues": ignored,
             **r, "grade": g, "stream_file": str(out.relative_to(ROOT)),
         }
         with open(ledger, "a") as f:
@@ -683,6 +781,10 @@ def main() -> None:
                     help="max wait for a clean baseline (pods Ready, no alert, no recent Causely diagnosis)")
     ap.add_argument("--no-causely-gate", dest="causely_gate", action="store_false",
                     help="don't wait for recent Causely diagnoses to clear before injecting")
+    ap.add_argument("--ignore-stale-issues", action="store_true",
+                    help="WRITES to the Causely tenant: before each fault, ignore open issues in the namespace "
+                         "on --cluster whose diagnoses have ended (left over from earlier faults), and unignore "
+                         "them after the arms finish. Off by default.")
     ap.add_argument("--session-timeout-min", type=float, default=45)
     ap.add_argument("--allow-dirty-baseline", action="store_true")
     ap.add_argument("--no-grade", action="store_true")
