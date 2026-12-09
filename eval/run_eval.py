@@ -127,7 +127,33 @@ def agent_env() -> dict:
     Agent sessions also get stdin=DEVNULL: `claude -p` adds piped stdin to the
     prompt, so an inherited stdin (e.g. `python3 - <<EOF`) reached the agent."""
     return {k: v for k, v in os.environ.items()
-            if not (k.startswith("CLAUDE") or k == "ANTHROPIC_BASE_URL")}
+            if k in AGENT_AUTH_VARS
+            or not (k.startswith("CLAUDE") or k == "ANTHROPIC_BASE_URL")}
+
+
+# Login for a CLI authenticated by token (`claude setup-token`) rather than
+# the keychain: kept, or agent sessions start "Not logged in".
+AGENT_AUTH_VARS = {"CLAUDE_CODE_OAUTH_TOKEN"}
+
+
+def preflight_login(model: str) -> None:
+    """Fail the run before the first fault if an agent session cannot log in.
+    Otherwise every arm 'succeeds' in one turn with 'Not logged in' as its
+    report, gets graded Wrong, and the faults are used up."""
+    with tempfile.TemporaryDirectory() as d:
+        p = subprocess.run(
+            ["claude", "--print", "--output-format", "json", "--model", model, "--tools", "",
+             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
+             "--settings", AGENT_SETTINGS, "--no-session-persistence", "--max-turns", "1",
+             "--", "Reply with just: ok"],
+            cwd=d, capture_output=True, text=True, timeout=120, env=agent_env(),
+            stdin=subprocess.DEVNULL)
+    try:
+        res = json.loads(p.stdout)
+    except Exception:  # noqa: BLE001
+        res = {"is_error": True, "result": (p.stdout + p.stderr)[-300:]}
+    if p.returncode or res.get("is_error") or not res.get("total_cost_usd"):
+        raise SystemExit(f"agent session cannot run: {str(res.get('result'))[:300]}")
 
 
 AGENT_SETTINGS = json.dumps({"enabledPlugins": {f"{n}@builtin": False for n in BUILTIN_PLUGINS_OFF}})
@@ -604,10 +630,16 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
     restored = env.wait_clean(args.baseline_timeout_min * 60)
     log(f"   restore confirmed: {restored['clean']}")
 
+    dead = []
     for arm, (_p, _fh, out, work) in procs.items():
         r = parse_stream(out, arm)
         shutil.rmtree(work, ignore_errors=True)
-        g = grade(fault, r["report"], args.grader_model) if not args.no_grade else {}
+        # A session that spent nothing and called no tool never ran (login,
+        # quota, CLI failure): record it as an error, ungraded, and stop below.
+        if not r.get("cost_usd") and not r.get("tool_calls_by_server"):
+            r["error"] = f"session did not run: {str(r.get('report'))[:300]}"
+            dead.append(arm)
+        g = grade(fault, r["report"], args.grader_model) if not (args.no_grade or arm in dead) else {}
         row = {
             "run_id": run_id, "fault": fault["id"], "tier": fault["tier"], "arm": arm, "rep": rep,
             "cluster": args.cluster, "model": args.model, "max_turns": args.max_turns,
@@ -622,6 +654,8 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
         log(f"   [{arm}] {r['result_subtype']} turns={r['turns']} calls={r['tool_calls_by_server']} "
             f"first_causely={r['first_causely_call_position']} cost=${r['cost_usd']} "
             f"leaks={r['leak_hits'] or 'none'} lockdown={r['lockdown']['ok']} grade={g.get('verdict')}")
+    if dead:
+        raise SystemExit(f"arm(s) {', '.join(dead)} did not run; stopping (see the ledger's error field)")
 
 
 def main() -> None:
@@ -687,6 +721,7 @@ def main() -> None:
     run_id = now().strftime("%Y%m%dT%H%M%SZ")
     ledger = Path(args.ledger) if args.ledger else RESULTS / f"ledger_{run_id}.jsonl"
     log(f"run {run_id}  model={args.model}  context={args.kube_context}  cluster={args.cluster}  ledger={ledger}")
+    preflight_login(args.model)
     env = Env(args)
     mcp = Mcp(args, env)
     try:
