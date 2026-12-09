@@ -597,6 +597,8 @@ python eval/run_eval.py --kube-context kind-<name> --kind-cluster <name> \
 python eval/report.py eval/results/ledger_<run>.jsonl
 ```
 
+`python eval/export_genai_otlp.py <ledger> [<ledger> ...]` turns every agent session of those ledgers into an OTLP/JSON trace in `eval/.runtime/traces/`, following the OpenTelemetry GenAI conventions: an `invoke_agent` root with the task, report, token totals and the grade, and `chat` and `execute_tool` children with real timing from the CLI's event timestamps.
+
 Flags: `--model`, `--start-delay-min`, `--max-turns` (same cap for both arms), `--reps`, `--faults`, `--arms`, `--causely-skill`. Arm B authenticates with `CAUSELY_MCP_CLIENT_BASIC` (base64 `client_id:secret`) if set, otherwise through `mcp-remote` with a cached OAuth login.
 
 ### kind
