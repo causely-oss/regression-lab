@@ -19,6 +19,13 @@ would fall inside arm B's 60-minute window -> inject -> wait --start-delay-min
 prompt -> restore, reset and confirm -> grade each report blind -> append one
 ledger row per arm.
 
+With --trigger alerts the arms are prompted by alerts instead of the fault's
+prompt: after the same wait, every alert labelled ab_alert="true" that is
+firing in Grafana (rules from eval/alerts/rules.yaml, loaded with
+eval/alerts/apply.py) gets its own arm A and arm B session, all started
+together, each prompted with that one alert. Each report is graded against the
+fault's ground truth; ledger rows carry the alert.
+
 Prerequisites (operator machine):
   * admin kubectl context for the cluster (--kube-context)
   * Grafana reachable at --grafana-url (+ GRAFANA_SERVICE_ACCOUNT_TOKEN or
@@ -34,6 +41,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
@@ -61,6 +70,7 @@ NAMESPACE = "scenario-01"
 
 # The window arm B is told to read Causely diagnoses in (see first_step("B")).
 CAUSELY_WINDOW_MIN = 60
+LINK_SETTLE_S = 120  # after the first alert links to an issue, give the others this long
 # The baseline gate ignores diagnoses younger than this. Causely can keep one
 # short "Service Congested" diagnosis hopping between healthy services (each
 # ends after ~2 min as the next starts), so there is always a fresh one; the
@@ -87,9 +97,25 @@ def platform(cluster: str) -> str:
     )
 
 
-def first_step(arm: str, cluster: str) -> str:
+def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = False) -> str:
     if arm == "A":
         return "Start with the reported symptom and trace its dependencies."
+    if trigger == "alerts" and skill:
+        # The Causely alert-triage skill (appended below) decides how to read the
+        # alert and its linked issue; this only says where the alert lives.
+        return (f"You were paged by an alert from the '{NAMESPACE}' namespace of the '{cluster}' cluster. "
+                "Investigate it by following the causely-alert-triage skill below. Answer in the sections "
+                "the user asks for, not the skill's output format.")
+    if trigger == "alerts":
+        # Causely ingests the same alerts (eval/alerts routes them to the mediator),
+        # so arm B starts from the alert it was paged with, not from all diagnoses.
+        return (f"Start with Causely: find the alert you were paged with using get_alerts (in the "
+                f"'{NAMESPACE}' namespace of the '{cluster}' cluster) and call investigate_alert on it. "
+                "Take the issue Causely linked to it as your leading hypothesis, then verify it with "
+                "Kubernetes and Grafana before you answer. If the alert has no linked issue, get the active "
+                f"diagnoses in that namespace and cluster that started in the last {CAUSELY_WINDOW_MIN} "
+                "minutes and take the one related to the alert; if Causely has nothing relevant, start with "
+                "the alert and trace its dependencies.")
     return (f"Start with Causely: get the active diagnoses in the '{NAMESPACE}' namespace of the "
             f"'{cluster}' cluster that started in the last {CAUSELY_WINDOW_MIN} minutes, take the one "
             "related to the reported symptom as your leading hypothesis, then verify it with Kubernetes "
@@ -114,12 +140,12 @@ DENY_TOOLS += [f"mcp__causely__{t}" for t in CAUSELY_WRITE_TOOLS]
 # them off through --settings (which still applies). cc-plugin-sec-default is
 # the organization's managed security layer: it cannot be disabled from a user
 # setting and has no skills, hooks, MCP servers or prompt content, so it is the
-# only plugin allowed (besides arm B's --causely-skill). Any other plugin
+# only plugin allowed. Any other plugin
 # fails the lockdown check, so a CLI update that adds one is caught.
 BUILTIN_PLUGINS_OFF = ["cc-plugin-agents-md", "cc-plugin-telemetry", "cc-plugin-privacy",
                        "cc-plugin-plugin-authoring", "cc-plugin-verbs", "cc-plugin-easel",
                        "cc-plugin-sec-default"]
-ALLOWED_PLUGINS = {"cc-plugin-sec-default", "causely-skill"}
+ALLOWED_PLUGINS = {"cc-plugin-sec-default"}
 
 
 def agent_env() -> dict:
@@ -173,6 +199,8 @@ LEAK_PATTERNS = {
     "scenario-0": r"scenario-0(?!1(?![-a-zA-Z0-9]))|scenario-1\d",
     "latency_ms": r"latency_ms",
 }
+
+AB_ALERT_LABEL = "ab_alert"   # eval/alerts/rules.yaml
 
 ALERT_EXPRS = {  # mirrors k8s/04-observability.yaml / environment/alert_rules.yml
     "ServiceHighErrorRate": (
@@ -256,6 +284,22 @@ class Env:
                 bad.append(p["metadata"]["name"])
         return (not bad and bool(data.get("items"))), bad
 
+    def grafana_alerts(self) -> list:
+        """Firing (not silenced) Grafana-managed alerts labelled ab_alert="true",
+        oldest first; [] if Grafana cannot be read."""
+        tok = os.environ.get("GRAFANA_SERVICE_ACCOUNT_TOKEN")
+        auth = (f"Bearer {tok}" if tok else "Basic " + base64.b64encode(
+            f"{os.environ.get('GRAFANA_USERNAME') or 'admin'}:{os.environ.get('GRAFANA_PASSWORD') or 'admin'}"
+            .encode()).decode())
+        q = urllib.parse.urlencode({"filter": f'{AB_ALERT_LABEL}="true"', "active": "true",
+                                    "silenced": "false", "inhibited": "false"})
+        req = urllib.request.Request(f"{self.args.grafana_url}/api/alertmanager/grafana/api/v2/alerts?{q}",
+                                     headers={"Authorization": auth})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            alerts = json.load(r)
+        return sorted((a for a in alerts if (a.get("status") or {}).get("state", "active") == "active"),
+                      key=lambda a: (a.get("startsAt", ""), a["labels"].get("alertname", "")))
+
     def firing(self) -> dict:
         out = {}
         for name, expr in ALERT_EXPRS.items():
@@ -269,6 +313,13 @@ class Env:
         try:  # rules loaded in Prometheus, if any
             for r in self.prom(f'ALERTS{{alertstate="firing",namespace="{NAMESPACE}"}}'):
                 out.setdefault(r["metric"].get("alertname", "?"), []).append(r["metric"].get("job", "?"))
+        except Exception:  # noqa: BLE001
+            pass
+        try:  # the alert-trigger rules in Grafana (eval/alerts), if loaded
+            for a in self.grafana_alerts():
+                lb = a["labels"]
+                out.setdefault(lb.get("alertname", "?"), []).append(
+                    "->".join(x for x in (lb.get("service_name"), lb.get("server_address")) if x) or "?")
         except Exception:  # noqa: BLE001
             pass
         return out
@@ -348,6 +399,7 @@ class Mcp:
             p.chmod(0o600)
             self.paths[arm] = p
         self.causely_server = json.loads(self.paths["B"].read_text())["mcpServers"]["causely"]
+        self._issue_cache: dict = {}
 
     def causely_recent(self, minutes: float, min_age: float = 0) -> list:
         """Read-only: active diagnoses in the namespace that started within the
@@ -385,6 +437,28 @@ class Mcp:
             return json.loads(raw)
         except json.JSONDecodeError:
             return {"error": f"unparseable {tool} result: {raw[:300]}"}
+
+    def causely_alerts(self, cluster: str, since: datetime) -> list | dict:
+        """Read-only: alerts Causely received on this cluster since `since`, newest
+        record first. Each record carries the entity, symptom and linked issues."""
+        res = self._causely("get_alerts", {"active_only": False, "limit": 200,
+                                           "start_time": since.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        if "error" in res:
+            return res
+        out = [a for a in res.get("alerts") or []
+               if ((a.get("entity") or {}).get("labels") or {}).get("causely.ai/cluster") == cluster]
+        return sorted(out, key=lambda a: a.get("last_seen_at") or "", reverse=True)
+
+    def issue_summary(self, issue_id: str) -> dict:
+        """Read-only: name, entity and primary diagnosis of one Causely issue."""
+        if issue_id not in self._issue_cache:
+            d = self._causely("get_issue_details", {"issue_id": issue_id})
+            x = (d.get("issues") or [{}])[0] if "error" not in d else {}
+            e = x.get("entity") or {}
+            self._issue_cache[issue_id] = {
+                "id": issue_id, "name": x.get("name"), "state": x.get("state"), "entity": e.get("name"), "entity_type": e.get("type"),
+                "primary_diagnosis": (x.get("primary_diagnosis") or {}).get("name"), "started_at": x.get("started_at")}
+        return self._issue_cache[issue_id]
 
     def open_issues(self) -> list | dict:
         """Read-only: active Causely issues in the namespace on this cluster."""
@@ -489,22 +563,21 @@ class Mcp:
 
 # ── agent session ────────────────────────────────────────────────────────────
 
-def skill_plugin_dir(path: str) -> str:
-    """Accept a plugin dir (has .claude-plugin/) or a skill dir (has SKILL.md, or
-    sub-dirs that do) and return a plugin dir Claude Code can load."""
+def skill_text(path: str) -> str:
+    """The SKILL.md body (front matter dropped) of a skill dir, or of each skill in a
+    plugin or skills dir. Arm B runs with no built-in tools, so it cannot call the
+    Skill tool to load a skill; the text goes into its system prompt instead, which
+    is what loading a skill does."""
     p = Path(path).expanduser().resolve()
-    if (p / ".claude-plugin").is_dir():
-        return str(p)
-    skills = [p] if (p / "SKILL.md").exists() else [d for d in p.iterdir() if (d / "SKILL.md").exists()]
-    if not skills:
+    files = sorted([p / "SKILL.md"] if (p / "SKILL.md").exists() else
+                   list(p.glob("*/SKILL.md")) + list(p.glob("skills/*/SKILL.md")))
+    if not files:
         raise SystemExit(f"--causely-skill {p}: no SKILL.md found")
-    plug = RUNTIME / "causely-skill-plugin"
-    shutil.rmtree(plug, ignore_errors=True)
-    (plug / ".claude-plugin").mkdir(parents=True)
-    (plug / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "causely-skill", "version": "0.0.0"}))
-    for s in skills:
-        shutil.copytree(s, plug / "skills" / s.name)
-    return str(plug)
+    out = []
+    for f in files:
+        body = re.sub(r"\A---\n.*?\n---\n", "", f.read_text(), flags=re.S).strip()
+        out.append(f"<skill name=\"{f.parent.name}\">\n{body}\n</skill>")
+    return "\n\n".join(out)
 
 
 def build_cmd(arm: str, prompt: str, args, mcp: Mcp) -> list[str]:
@@ -517,12 +590,11 @@ def build_cmd(arm: str, prompt: str, args, mcp: Mcp) -> list[str]:
         "--tools", "",
         "--disallowedTools", ",".join(DENY_TOOLS),
         "--permission-mode", "bypassPermissions",
-        "--append-system-prompt", platform(args.cluster) + "\n" + first_step(arm, args.cluster),
+        "--append-system-prompt", platform(args.cluster) + "\n" + first_step(
+            arm, args.cluster, args.trigger, skill=bool(arm == "B" and args.causely_skill))
+        + ("\n\n" + skill_text(args.causely_skill) if arm == "B" and args.causely_skill else ""),
+        "--disable-slash-commands",
     ]
-    if arm == "B" and args.causely_skill:
-        cmd += ["--plugin-dir", skill_plugin_dir(args.causely_skill)]
-    else:
-        cmd += ["--disable-slash-commands"]
     return cmd + ["--", prompt]
 
 
@@ -576,7 +648,7 @@ def parse_stream(path: Path, arm: str) -> dict:
     servers = {s.get("name"): s.get("status") for s in init.get("mcp_servers", [])}
     plugin_names = [p.get("name") if isinstance(p, dict) else str(p) for p in init.get("plugins") or []]
     bad_plugins = [n for n in plugin_names
-                   if n not in ALLOWED_PLUGINS or (n == "causely-skill" and arm != "B")]
+                   if n not in ALLOWED_PLUGINS]
     return {
         "report": result.get("result", ""),
         "result_subtype": result.get("subtype"),
@@ -662,6 +734,58 @@ def grade(fault: dict, report: str, model: str) -> dict:
 
 # ── main loop ────────────────────────────────────────────────────────────────
 
+def causely_match(alert: dict, records: list) -> dict | None:
+    """The newest Causely record of a Grafana alert: same alert name, and an entity
+    named after its pod or service in the namespace."""
+    lb = alert["labels"]
+    names = {f"{lb.get('namespace')}/{lb[k]}" for k in ("pod", "service_name") if lb.get(k)}
+    for r in records:
+        if r.get("alert_name") == lb.get("alertname") and (r.get("entity") or {}).get("name") in names:
+            return r
+    return None
+
+
+def linked_alerts(args, env: "Env", mcp: "Mcp", since: datetime) -> tuple[list, list, dict]:
+    """Wait up to --link-wait-min for Causely to link firing alerts to issues.
+    Returns (linked, unlinked, stats); each item is (grafana_alert, causely_record)."""
+    deadline = time.time() + args.link_wait_min * 60
+    first_link = None
+    while True:
+        try:
+            firing = env.grafana_alerts()
+        except Exception as e:  # noqa: BLE001
+            firing = []
+            log(f"   could not read Grafana alerts: {e}")
+        records = mcp.causely_alerts(args.cluster, since)
+        if isinstance(records, dict):
+            log(f"   could not read Causely alerts: {records.get('error')}")
+            records = []
+        pairs = [(a, causely_match(a, records)) for a in firing]
+        linked = [(a, r) for a, r in pairs if r and r.get("issues")]
+        unlinked = [(a, r) for a, r in pairs if not (r and r.get("issues"))]
+        if linked and first_link is None:
+            first_link = time.time()
+        # Go once every firing alert is linked, LINK_SETTLE_S after the first link
+        # (others usually follow within a minute or two), or at the deadline.
+        if firing and not unlinked or (first_link and time.time() - first_link >= LINK_SETTLE_S) \
+                or time.time() >= deadline:
+            waited = round(args.link_wait_min * 60 - (deadline - time.time()))
+            return linked, unlinked, {"firing": len(firing), "linked": len(linked), "link_wait_s": waited}
+        time.sleep(60)
+
+
+def alert_prompt(alert: dict, closing: str) -> str:
+    """An on-call page for one firing alert: what Alertmanager would show, nothing
+    about the fault."""
+    lb, ann = alert["labels"], alert.get("annotations") or {}
+    keep = ("alertname", "severity", "cluster", "namespace", "service_name", "server_address", "pod", "datname")
+    labels = ", ".join(f"{k}={lb[k]}" for k in keep if lb.get(k))
+    return (f"You were paged by this alert, firing since {alert.get('startsAt', '?')}:\n"
+            f"  {lb.get('alertname', '?')} [{lb.get('severity', '?')}]: {ann.get('summary', '').strip()}\n"
+            f"  labels: {labels}\n"
+            f"Investigate what is causing it. {closing}")
+
+
 def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledger: Path, run_id: str) -> None:
     prompt = f"{fault['prompt'].strip()} {closing}"
     log(f"== {fault['id']} rep {rep}: reset + wait for clean baseline")
@@ -682,18 +806,25 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
         return
 
     ignored = []
-    if args.ignore_stale_issues:
-        ignored = mcp.ignore_stale_issues(args.start_delay_min + args.session_timeout_min + IGNORE_MARGIN_MIN)
+    # Alert mode follows the alert -> issue link. Causely reopens the same issue when a
+    # fault recurs, so ignoring "stale" issues would hide the very issue the alerts
+    # link to; the baseline gate already keeps leftover diagnoses out.
+    if args.ignore_stale_issues and args.trigger == "alerts":
+        log("   ignore-stale-issues: skipped in alert mode (it would hide the issues alerts link to)")
+    elif args.ignore_stale_issues:
+        link_wait = args.link_wait_min if args.trigger == "alerts" else 0
+        ignored = mcp.ignore_stale_issues(args.start_delay_min + link_wait + args.session_timeout_min
+                                          + IGNORE_MARGIN_MIN)
     try:
-        _inject_and_run(fault, rep, args, env, mcp, prompt, ledger, run_id, baseline, ignored)
+        _inject_and_run(fault, rep, args, env, mcp, prompt, closing, ledger, run_id, baseline, ignored)
     finally:
         if ignored:
             mcp.unignore_issues(ignored)
             log(f"   unignored {len(ignored)} issue(s)")
 
 
-def _inject_and_run(fault: dict, rep: int, args, env: Env, mcp: Mcp, prompt: str, ledger: Path,
-                    run_id: str, baseline: dict, ignored: list) -> None:
+def _inject_and_run(fault: dict, rep: int, args, env: Env, mcp: Mcp, prompt: str, closing: str,
+                    ledger: Path, run_id: str, baseline: dict, ignored: list) -> None:
     log(f"   inject: {fault['inject'].strip()}")
     inj = sh(fault["inject"], env.env, timeout=900)
     injected_at = now()
@@ -703,21 +834,56 @@ def _inject_and_run(fault: dict, rep: int, args, env: Env, mcp: Mcp, prompt: str
     time.sleep(args.start_delay_min * 60)
 
     snapshot = mcp.causely_snapshot(fault["detect_entities"])
+    # One trigger = one prompt that both arms get. Prompt mode: the fault's prompt.
+    # Alert mode: every firing ab_alert, each with its own A and B session.
+    triggers = [{"tag": "", "prompt": prompt, "alert": None}]
+    if args.trigger == "alerts":
+        # Only alerts Causely has linked to an issue get sessions: the alert -> issue
+        # link is the path arm B is meant to follow. The rest are recorded, unused.
+        linked, unlinked, link_stats = linked_alerts(args, env, mcp, injected_at)
+        def name(a):
+            lb = a["labels"]
+            return (f"{lb.get('alertname')} {lb.get('service_name', '')}"
+                    f"{'->' + lb['server_address'] if lb.get('server_address') else ''}")
+        def causely_view(r):
+            if not r:
+                return None
+            v = {k: r.get(k) for k in ("alert_name", "entity", "symptom_name", "mapping_state",
+                                       "created_at", "last_seen_at")}
+            v["issues"] = [mcp.issue_summary(i["id"]) for i in r.get("issues") or []]
+            return v
+        log(f"   {link_stats['firing']} alert(s) firing, {link_stats['linked']} linked to a Causely issue "
+            f"after {link_stats['link_wait_s']}s: "
+            + "; ".join(f"{name(a)} -> {[(i.get('name'), mcp.issue_summary(i['id'])['entity']) for i in r['issues']]}"
+                        for a, r in linked))
+        if unlinked:
+            log("   not linked (no session): " + "; ".join(name(a) for a, _ in unlinked))
+        if len(linked) > args.max_alerts:
+            log(f"   only the first {args.max_alerts} (oldest) get sessions")
+        linked.sort(key=lambda p: p[0].get("startsAt") or "")
+        unused = [{"labels": a["labels"], "causely": causely_view(r)} for a, r in unlinked]
+        triggers = [{"tag": f"-a{i:02d}", "prompt": alert_prompt(a, closing),
+                     "alert": {"labels": a["labels"], "annotations": a.get("annotations"),
+                               "startsAt": a.get("startsAt"), "causely": causely_view(r),
+                               **link_stats, "unlinked": unused}}
+                    for i, (a, r) in enumerate(linked[:args.max_alerts], 1)]
     started_at = now()
     minutes = round((started_at - injected_at).total_seconds() / 60, 2)
     procs = {}
-    for arm in args.arms:
-        work = Path(tempfile.mkdtemp(prefix="agent-"))  # empty cwd per session
-        out = RUNTIME / "streams" / f"{run_id}-{fault['id']}-r{rep}-{arm}.jsonl"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(out, "w")
-        procs[arm] = (subprocess.Popen(build_cmd(arm, prompt, args, mcp), cwd=work, stdout=fh,
-                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
-                                       env=agent_env()), fh, out, work)
-    log(f"   arms {','.join(procs)} started at +{minutes} min")
-    for arm, (p, fh, _out, _w) in procs.items():
+    for t in triggers:
+        for arm in args.arms:
+            work = Path(tempfile.mkdtemp(prefix="agent-"))  # empty cwd per session
+            out = RUNTIME / "streams" / f"{run_id}-{fault['id']}-r{rep}{t['tag']}-{arm}.jsonl"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(out, "w")
+            procs[(t["tag"], arm)] = (subprocess.Popen(build_cmd(arm, t["prompt"], args, mcp), cwd=work, stdout=fh,
+                                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                                       text=True, env=agent_env()), fh, out, work, t)
+    log(f"   {len(procs)} session(s) started at +{minutes} min")
+    deadline = time.time() + args.session_timeout_min * 60
+    for p, fh, _out, _w, _t in procs.values():
         try:
-            p.wait(timeout=args.session_timeout_min * 60)
+            p.wait(timeout=max(1, deadline - time.time()))
         except subprocess.TimeoutExpired:
             p.kill()
         fh.close()
@@ -729,27 +895,36 @@ def _inject_and_run(fault: dict, rep: int, args, env: Env, mcp: Mcp, prompt: str
     log(f"   restore confirmed: {restored['clean']}")
 
     dead = []
-    for arm, (_p, _fh, out, work) in procs.items():
+    if args.trigger == "alerts" and not triggers:
+        with open(ledger, "a") as f:
+            f.write(json.dumps({"run_id": run_id, "cluster": args.cluster, "fault": fault["id"], "tier": fault["tier"],
+                                "rep": rep, "trigger": "alerts", "error": "no alert linked to a Causely issue",
+                                "link_stats": link_stats, "unlinked": unused,
+                                "injected_at": injected_at.isoformat(), "baseline": baseline}) + "\n")
+    for (tag, arm), (_p, _fh, out, work, t) in procs.items():
         r = parse_stream(out, arm)
         shutil.rmtree(work, ignore_errors=True)
         # A session that spent nothing and called no tool never ran (login,
         # quota, CLI failure): record it as an error, ungraded, and stop below.
         if not r.get("cost_usd") and not r.get("tool_calls_by_server"):
             r["error"] = f"session did not run: {str(r.get('report'))[:300]}"
-            dead.append(arm)
+            dead.append(f"{arm}{tag}")
         g = grade(fault, r["report"], args.grader_model) if not (args.no_grade or arm in dead) else {}
         row = {
             "run_id": run_id, "fault": fault["id"], "tier": fault["tier"], "arm": arm, "rep": rep,
             "cluster": args.cluster, "model": args.model, "max_turns": args.max_turns,
             "injected_at": injected_at.isoformat(), "started_at": started_at.isoformat(),
-            "minutes_from_injection": minutes, "prompt": prompt,
+            "minutes_from_injection": minutes, "prompt": t["prompt"],
+            "trigger": args.trigger, "alert": t["alert"],
+            "causely_skill": (hashlib.sha256(skill_text(args.causely_skill).encode()).hexdigest()[:12]
+                              if arm == "B" and args.causely_skill else None),
             "baseline": baseline, "restore_confirmed": restored,
             "causely_snapshot": snapshot, "ignored_issues": ignored,
             **r, "grade": g, "stream_file": str(out.relative_to(ROOT)),
         }
         with open(ledger, "a") as f:
             f.write(json.dumps(row) + "\n")
-        log(f"   [{arm}] {r['result_subtype']} turns={r['turns']} calls={r['tool_calls_by_server']} "
+        log(f"   [{arm}{tag}] {r['result_subtype']} turns={r['turns']} calls={r['tool_calls_by_server']} "
             f"first_causely={r['first_causely_call_position']} cost=${r['cost_usd']} "
             f"leaks={r['leak_hits'] or 'none'} lockdown={r['lockdown']['ok']} grade={g.get('verdict')}")
     if dead:
@@ -765,7 +940,8 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--faults", default="all", help="comma-separated ids from prompts.yaml, or 'all'")
     ap.add_argument("--arms", default="A,B")
-    ap.add_argument("--causely-skill", help="Causely skill or plugin directory; loaded for arm B only")
+    ap.add_argument("--causely-skill", help="Causely skill dir (or a dir of skills); its SKILL.md text is "
+                    "added to arm B's system prompt, since arm B has no Skill tool")
     ap.add_argument("--kube-context", default=None, help="admin context (default: current)")
     ap.add_argument("--kind-cluster", help="kind cluster name: regression images are kind-loaded, not pushed")
     ap.add_argument("--cluster", help="cluster name as Causely knows it; scopes arm B's prompt, the Causely "
@@ -786,6 +962,15 @@ def main() -> None:
                          "on --cluster whose diagnoses have ended (left over from earlier faults), and unignore "
                          "them after the arms finish. Off by default.")
     ap.add_argument("--session-timeout-min", type=float, default=45)
+    ap.add_argument("--trigger", choices=["prompt", "alerts"], default="prompt",
+                    help="prompt: both arms get the fault's prompt. alerts: after the same wait, one arm A and "
+                         "one arm B session per firing Grafana alert labelled ab_alert=\"true\" "
+                         "(eval/alerts), each prompted with that alert")
+    ap.add_argument("--link-wait-min", type=float, default=15,
+                    help="with --trigger alerts, after --start-delay-min wait up to this long for Causely to "
+                         "link firing alerts to issues; only linked alerts get sessions")
+    ap.add_argument("--max-alerts", type=int, default=10,
+                    help="with --trigger alerts, at most this many alerts (oldest first) get sessions")
     ap.add_argument("--allow-dirty-baseline", action="store_true")
     ap.add_argument("--no-grade", action="store_true")
     ap.add_argument("--ledger", help="JSONL ledger path (default eval/results/ledger_<run>.jsonl)")
@@ -816,7 +1001,7 @@ def main() -> None:
                   f"  inject : {f['inject'].strip()}\n  restore: {f['restore'].strip()}\n"
                   f"  culprit: {f['culprit']}")
         for arm in args.arms:
-            print(f"\nsystem prompt {arm}:\n{platform(args.cluster)}\n{first_step(arm, args.cluster)}")
+            print(f"\nsystem prompt {arm}:\n{platform(args.cluster)}\n{first_step(arm, args.cluster, args.trigger)}")
         return
 
     RESULTS.mkdir(exist_ok=True)

@@ -469,6 +469,8 @@ bash inject/restore_cpu_throttle.sh     # restore
 **Red herrings:** profile-service and user-service appear slow in traces but are healthy
 **Eval prompt:** *"Search is extremely slow and returning errors."*
 
+The benchmark's `toggle-search-degraded` fault uses a single-culprit variant instead: `inject/inject_ranking_degraded.sh` slows ranking-service (~500ms) and makes it fail ~5% of requests, leaving search-service healthy, so search-service and frontend are only victims (`inject/restore_ranking_degraded.sh` restores it).
+
 ### Scenario 3: External API Degradation
 
 ```bash
@@ -576,7 +578,7 @@ kubectl delete namespace scenario-01
 | Arm | MCP servers (`--strict-mcp-config`, nothing else loads) |
 |-----|------------------------------------------------------|
 | A | Grafana MCP (`eval/mcp/arm-a.json`) + Kubernetes MCP with a read-only identity |
-| B | the same two + Causely MCP (`eval/mcp/arm-b.json`); optional Causely skill via `--causely-skill` |
+| B | the same two + Causely MCP (`eval/mcp/arm-b.json`); optional Causely skill text via `--causely-skill` |
 
 The agent has **no built-in tools** (no Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch), no user/project settings, and runs from an empty temp directory, so it can only see the platform through those MCP servers. Its Kubernetes identity (`k8s/agent/rbac.yaml`) can get/list/watch workloads, pods, logs and events in `scenario-01`; it has no exec, port-forward, proxy, Secrets or ConfigMaps. The runtime config endpoint on every service answers only loopback, so the inject scripts (which exec into the pod) keep working while an agent gets a 404.
 
@@ -606,6 +608,24 @@ Flags: `--model`, `--start-delay-min`, `--max-turns` (same cap for both arms), `
 `k8s/kind/build-load.sh` builds every image from the checkout (tag `build-<sha>`) and loads it into kind; `k8s/kind/deploy.sh` applies the stack with those images, sends traces/metrics/logs to a `grafana/otel-lgtm` pod in namespace `lgtm` and to the Causely mediator in namespace `causely`, and applies the agent RBAC.
 
 Causely issues stay open for at least a day after their diagnoses end, so a fault's leftover issue shows up in the service summaries arm B reads during later faults on the same cluster. `--ignore-stale-issues` ignores those (open issues in the namespace on `--cluster` whose primary diagnosis has ended) after the baseline gate and before injecting, waits until Causely stops listing them, records them in the ledger row as `ignored_issues`, and unignores them after the arms finish. It **writes to the Causely tenant** and needs a key with the Developer or Admin role, so it is off by default. Unignoring clears the ignore, but an issue's severity can stay `Hidden` until Causely recomputes it.
+
+### Alert-triggered runs
+
+`--trigger alerts` prompts the arms with alerts instead of the fault's prompt. Injection and the `--start-delay-min` wait are unchanged. Then the harness waits up to `--link-wait-min` (default 15) for Causely to link the firing alerts to an issue, and every Grafana alert labelled `ab_alert="true"` that is firing **and linked to a Causely issue** gets its own arm A and arm B session (at most `--max-alerts`, default 10, oldest first), all started together, each prompted with that one alert's name, summary and labels. An alert with no linked issue gets no session: without an issue there is no deterministic path from the alert to a cause. Every report is graded against the fault's ground truth. Each ledger row carries its `alert`, with Causely's view of it (mapping state, symptom, and each linked issue's name, entity, state and primary diagnosis); firing alerts that never linked are listed under `unlinked`. The baseline gate also waits for these alerts to clear.
+
+In alert mode `--ignore-stale-issues` is skipped: Causely reopens the same issue when a fault recurs, so ignoring "stale" issues would hide the very issues the alerts link to.
+
+The rules are in [`eval/alerts/rules.yaml`](eval/alerts/rules.yaml): generic service and dependency latency and error-rate rules (latency against each series' own 24h median p95), process restarts, Redis memory and cache misses, and long-running Postgres queries. No rule names a service. Each alert carries `namespace` and `pod`, so Causely can map it to an entity. Load them into the lab Grafana and route them to the Causely mediator's Alertmanager endpoint with:
+
+```bash
+python eval/alerts/apply.py --cluster <name>
+```
+
+That creates one folder, a webhook contact point to `http://mediator.causely:9093/api/v1/alerts` and one notification-policy route that resends firing alerts every minute (Causely links an alert to an issue when it receives it, so a long repeat interval leaves alerts unlinked), and leaves everything else in Grafana alone; `--remove` takes them out.
+
+The mediator must accept alerts and map each rule to a symptom. [`eval/alerts/causely-values.yaml`](eval/alerts/causely-values.yaml) turns on the Alertmanager intake with the alert mappings, and points the Prometheus scraper at the lab Prometheus for the Postgres and Redis exporters, which run as sidecars in the `payments-db` and `redis` pods. Merge it into the Causely release with `helm upgrade --reuse-values -f eval/alerts/causely-values.yaml`.
+
+`--causely-skill <dir>` gives arm B a Causely skill, for example `causely-alert-triage` from [causely-client](https://github.com/causely-oss/causely-client/tree/main/skills). The arms run with no built-in tools, so they cannot load a skill themselves; the skill's `SKILL.md` text goes into arm B's system prompt, and in alert mode arm B is told to follow it. Each arm B row records the skill's hash in `causely_skill`.
 
 ### Several clusters on one Causely tenant
 

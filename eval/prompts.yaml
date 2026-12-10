@@ -56,21 +56,20 @@ faults:
 
   - id: toggle-search-degraded
     tier: toggle
-    inject: bash inject/inject_cpu_throttle.sh
-    restore: bash inject/restore_cpu_throttle.sh
+    inject: bash inject/inject_ranking_degraded.sh
+    restore: bash inject/restore_ranking_degraded.sh
     prompt: "Search is extremely slow and sometimes returns errors. Find the root cause and the fix."
-    culprit: search-service, ranking-service
+    culprit: ranking-service
     correct: >
-      search-service (~800ms, ~8% errors) and ranking-service (~500ms, ~5%
-      errors) are themselves slow and erroring; the added latency/errors originate
-      in those two services, not in their downstreams. Fix: remediate/restart/roll
-      back search-service and ranking-service. Naming only one of the two is
-      Partial.
+      ranking-service is itself slow (~10ms -> ~500ms) and fails ~5% of requests
+      with HTTP 500, inside its own request handling; its dependencies are healthy.
+      search-service and frontend are slower and erroring only because they wait
+      on ranking-service. Fix: remediate/restart/roll back ranking-service.
     wrong: >
-      Blames profile-service, user-service, cache-service, analytics-service,
-      recommendation-service, Redis or the frontend.
-    detect_entities: "search-service|ranking-service"
-
+      Blames search-service or the frontend as the origin, or profile-service,
+      user-service, cache-service, analytics-service, recommendation-service or
+      Redis.
+    detect_entities: "ranking-service"
   - id: toggle-external-api
     tier: toggle
     inject: bash inject/inject_external_api_latency.sh

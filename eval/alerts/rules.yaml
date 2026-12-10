@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+# Grafana-managed alert rules for alert-triggered A/B runs (run_eval.py --trigger alerts).
+#
+# Every rule maps to a Causely entity and symptom; see eval/alerts/causely-values.yaml.
+#
+# Generic on purpose: no rule names a service, database or fault. Every alert
+# instance carries `namespace` and `pod` so Causely can map it to an entity;
+# the HTTP metrics have no pod label, so per-service rules join one pod per
+# service from `up`. Latency rules compare against each series' own 24h median
+# p95, so fast and slow services use the same rule.
+#
+# eval/alerts/apply.py loads these into Grafana (folder below) and routes every
+# alert with label ab_alert="true" to the Causely mediator's Alertmanager webhook.
+folder: {uid: ab-alerts, title: A/B alert triggers}
+group: ab-alerts
+interval_seconds: 60
+for: 2m
+labels: {ab_alert: "true"}
+
+# Reused PromQL fragments; {up}, {server_p95}, {client_p95} are substituted.
+fragments:
+  up: 'max by (service_name, namespace, pod) (topk by (service_name) (1, up{namespace="scenario-01"}))'
+  server_p95: 'histogram_quantile(0.95, sum by (service_name, le) (rate(http_server_request_duration_seconds_bucket[5m])))'
+  client_p95: 'histogram_quantile(0.95, sum by (service_name, server_address, le) (rate(http_client_request_duration_seconds_bucket[5m])))'
+
+rules:
+  - name: ServiceLatencyP95High
+    severity: warning
+    summary: 'p95 latency of {{ $labels.service_name }} is {{ printf "%.3f" $values.A.Value }}s, more than 2.5x its usual p95'
+    expr: '(({server_p95}) > 0.02 and ({server_p95}) > 2.5 * quantile_over_time(0.5, ({server_p95})[24h:10m])) * on (service_name) group_left (namespace, pod) {up}'
+
+  - name: ServiceErrorRateHigh
+    severity: critical
+    summary: '{{ humanizePercentage $values.A.Value }} of requests to {{ $labels.service_name }} return 5xx'
+    expr: '((sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m])) / sum by (service_name) (rate(http_server_request_duration_seconds_count[5m]))) > 0.02) * on (service_name) group_left (namespace, pod) {up}'
+
+  - name: DependencyLatencyP95High
+    severity: warning
+    summary: 'p95 latency of calls from {{ $labels.service_name }} to {{ $labels.server_address }} is {{ printf "%.3f" $values.A.Value }}s, more than 2.5x usual'
+    expr: '(({client_p95}) > 0.02 and ({client_p95}) > 2.5 * quantile_over_time(0.5, ({client_p95})[24h:10m])) * on (service_name) group_left (namespace, pod) {up}'
+
+  - name: DependencyErrorRateHigh
+    severity: critical
+    summary: '{{ humanizePercentage $values.A.Value }} of calls from {{ $labels.service_name }} to {{ $labels.server_address }} return 5xx'
+    expr: '((sum by (service_name, server_address) (rate(http_client_request_duration_seconds_count{http_response_status_code=~"5.."}[5m])) / sum by (service_name, server_address) (rate(http_client_request_duration_seconds_count[5m]))) > 0.02) * on (service_name) group_left (namespace, pod) {up}'
+
+  - name: ServiceProcessRestarted
+    severity: critical
+    summary: '{{ $labels.service_name }} ({{ $labels.pod }}) restarted {{ printf "%.0f" $values.A.Value }} time(s) in the last 15 minutes'
+    expr: 'label_replace(changes(process_start_time_seconds{namespace="scenario-01"}[15m]) > 0, "container", "$1", "k8s_container_name", "(.+)")'
+
+  - name: RedisMemoryNearLimit
+    severity: warning
+    summary: 'Redis memory use is {{ humanizePercentage $values.A.Value }} of maxmemory'
+    expr: 'redis_memory_used_bytes{namespace="scenario-01"} / (redis_memory_max_bytes{namespace="scenario-01"} > 0) > 0.9'
+
+  - name: RedisCacheMissRatioHigh
+    severity: warning
+    summary: 'Redis keyspace miss ratio is {{ humanizePercentage $values.A.Value }}'
+    expr: '(rate(redis_keyspace_misses_total{namespace="scenario-01"}[5m]) / (rate(redis_keyspace_misses_total{namespace="scenario-01"}[5m]) + rate(redis_keyspace_hits_total{namespace="scenario-01"}[5m]) > 1)) > 0.8'
+
+  - name: PostgresLongRunningQueries
+    severity: warning
+    summary: 'Longest active Postgres transaction in database {{ $labels.datname }} has run {{ printf "%.1f" $values.A.Value }}s'
+    expr: 'max by (namespace, pod, service_name, datname) (pg_stat_activity_max_tx_duration{namespace="scenario-01", state="active"}) > 1'

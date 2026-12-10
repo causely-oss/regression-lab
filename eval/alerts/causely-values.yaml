@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+# Causely Helm values for alert-triggered runs (merge with --reuse-values -f this file).
+#
+# 1. Alertmanager intake on the mediator, and alert_mappings so every rule in
+#    rules.yaml maps to an entity AND a symptom. The service latency and error
+#    rules map by keyword on their own; the ones below need a symptom named.
+# 2. The Prometheus scraper reads the lab Prometheus for the postgres and redis
+#    exporters, so payments-db and redis are modelled as a database and a cache
+#    (DB*/PG*/Redis* symptoms). Both exporters run as sidecars in the pod they
+#    watch (k8s/02-data-stores.yaml), so the chart's own pod discovery applies.
+scrapers:
+  prometheus:
+    servers:
+      prometheus:
+        endpoint: http://lgtm.lgtm.svc.cluster.local:9090
+        exporters:
+        - postgres
+        - redis
+mediator:
+  alertmanager:
+    enabled: true
+    port: 9093
+    alert_mappings:
+    - alert_name: RedisMemoryNearLimit
+      symptom: RedisMemoryUtilization_High
+      entity:
+        workload: {}
+      discovery:
+      - kubernetes_pod:
+          namespace: namespace
+          pod_name: pod
+    - alert_name: RedisCacheMissRatioHigh
+      symptom: RedisHitMissRate_High
+      entity:
+        workload: {}
+      discovery:
+      - kubernetes_pod:
+          namespace: namespace
+          pod_name: pod
+    - alert_name: PostgresLongRunningQueries
+      symptom: DBQueryDuration_High
+      entity:
+        workload: {}
+      discovery:
+      - kubernetes_pod:
+          namespace: namespace
+          pod_name: pod
+    - alert_name: ServiceProcessRestarted
+      symptom: FrequentCrash_High
+      entity:
+        container: {}
+      discovery:
+      - kubernetes_container:
+          namespace: namespace
+          pod_name: pod
+          container_name: container
