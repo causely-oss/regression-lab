@@ -603,6 +603,8 @@ python eval/report.py eval/results/ledger_<run>.jsonl
 
 Flags: `--model`, `--start-delay-min`, `--max-turns` (same cap for both arms), `--reps`, `--faults`, `--arms`, `--causely-skill`. Arm B authenticates with `CAUSELY_MCP_CLIENT_BASIC` (base64 `client_id:secret`) if set, otherwise through `mcp-remote` with a cached OAuth login.
 
+Before every fault the harness resets the toggles and waits for a clean, quiet baseline: all pods Ready, no firing alert, no Causely diagnosis arm B would count as recent, no pod created or container restarted within `--churn-window-min` (default 60, arm B's look-back), Redis at the limits it starts with, and no active Causely `VersionChanged` in the namespace (Causely keeps one active for about 6 hours after a deploy). All of that must then hold for `--quiet-min` (default 10) in a row. A fault whose baseline is still dirty after `--baseline-timeout-min` (default 90) is skipped and logged as a ledger row with `error: "baseline not clean"` and the reasons. Regression faults deploy and roll back an image, so the fault after one waits for its `VersionChanged` to end; run them last, or apart from the other faults. `--shuffle-seed N` shuffles the fault order in each rep (reproducibly), so a fault does not always follow the same neighbour.
+
 ### kind
 
 `k8s/kind/build-load.sh` builds every image from the checkout (tag `build-<sha>`) and loads it into kind; `k8s/kind/deploy.sh` applies the stack with those images, sends traces/metrics/logs to a `grafana/otel-lgtm` pod in namespace `lgtm` and to the Causely mediator in namespace `causely`, and applies the agent RBAC.
