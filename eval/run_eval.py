@@ -73,7 +73,6 @@ NAMESPACE = "scenario-01"
 CAUSELY_WINDOW_MIN = 60
 # The limits Redis starts with (k8s/02-data-stores.yaml); every restore puts them back.
 REDIS_CONFIG = {"maxmemory": "268435456", "maxmemory-policy": "allkeys-lru"}
-LINK_SETTLE_S = 120  # after the first alert links to an issue, give the others this long
 # The baseline gate ignores diagnoses younger than this. Causely can keep one
 # short "Service Congested" diagnosis hopping between healthy services (each
 # ends after ~2 min as the next starts), so there is always a fresh one; the
@@ -830,9 +829,9 @@ def linked_alerts(args, env: "Env", mcp: "Mcp", since: datetime) -> tuple[list, 
         unlinked = [(a, r) for a, r in pairs if not (r and r.get("issues"))]
         if linked and first_link is None:
             first_link = time.time()
-        # Go once every firing alert is linked, LINK_SETTLE_S after the first link
-        # (others usually follow within a minute or two), or at the deadline.
-        if firing and not unlinked or (first_link and time.time() - first_link >= LINK_SETTLE_S) \
+        # Go once every firing alert is linked, --link-settle-min after the first link
+        # (victim alerts can link several minutes after the culprit's), or at the deadline.
+        if firing and not unlinked or (first_link and time.time() - first_link >= args.link_settle_min * 60) \
                 or time.time() >= deadline:
             waited = round(args.link_wait_min * 60 - (deadline - time.time()))
             return linked, unlinked, {"firing": len(firing), "linked": len(linked), "link_wait_s": waited}
@@ -1046,6 +1045,9 @@ def main() -> None:
     ap.add_argument("--link-wait-min", type=float, default=15,
                     help="with --trigger alerts, after --start-delay-min wait up to this long for Causely to "
                          "link firing alerts to issues; only linked alerts get sessions")
+    ap.add_argument("--link-settle-min", type=float, default=15,
+                    help="with --trigger alerts, after the first alert links, wait at most this long for the "
+                         "rest (victim alerts link later than the culprit's); capped by --link-wait-min")
     ap.add_argument("--max-alerts", type=int, default=10,
                     help="with --trigger alerts, at most this many alerts (oldest first) get sessions")
     ap.add_argument("--allow-dirty-baseline", action="store_true")
