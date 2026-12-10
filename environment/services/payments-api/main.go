@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -308,6 +309,11 @@ func main() {
 	}
 	cfg.MinConns = 5
 	cfg.MaxConns = 30
+	// Trace every query as an OpenTelemetry client span (db.system=postgresql,
+	// server.address=payments-db), so traces and service maps show the database hop.
+	shutdownTracer := initTracer()
+	defer shutdownTracer()
+	cfg.ConnConfig.Tracer = otelpgx.NewTracer()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -322,9 +328,6 @@ func main() {
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/payments/process", processPaymentHandler)
 	mux.Handle("/metrics", promhttp.Handler())
-
-	shutdownTracer := initTracer()
-	defer shutdownTracer()
 
 	handler := otelhttp.NewHandler(metricsMiddleware(mux), "payments-api", otelhttp.WithFilter(func(r *http.Request) bool {
 		return r.URL.Path != "/metrics" && r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/admin/")
