@@ -505,13 +505,13 @@ class Mcp:
         """Read-only: active VersionChanged symptoms (deploys, image or config
         changes; Causely keeps one active for about 6h) in the namespace on this
         cluster. A read error counts as not clean (fail closed)."""
+        # Symptom entities carry no cluster label, so scope by cluster in the query.
         res = self._causely("get_symptoms", {"symptom_name": "VersionChanged", "namespace_names": [NAMESPACE],
-                                             "active_only": True})
+                                             "cluster_names": [cluster], "active_only": True})
         if "error" in res:
             return [f"get_symptoms failed: {res['error'][:200]}"]
         return [f"{(x.get('entity') or {}).get('name')} since {x.get('started_at')}"
-                for x in res.get("symptoms") or []
-                if ((x.get("entity") or {}).get("labels") or {}).get("causely.ai/cluster") in (cluster, None)]
+                for x in res.get("symptoms") or []]
 
     def issue_summary(self, issue_id: str) -> dict:
         """Read-only: name, entity and primary diagnosis of one Causely issue."""
