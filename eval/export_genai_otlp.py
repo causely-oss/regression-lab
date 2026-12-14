@@ -39,7 +39,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_eval import ROOT, RUNTIME, first_step, platform, server_of, tool_result_text  # noqa: E402
+from run_eval import ROOT, RUNTIME, first_step, platform, server_of, skill_text, tool_result_text  # noqa: E402
 
 PROVIDER = "anthropic"
 CLIENT, INTERNAL = 3, 1
@@ -96,7 +96,18 @@ def usage_attrs(u: dict) -> dict:
             "gen_ai.usage.cache_creation.input_tokens": u["cw"]}
 
 
-def build(row: dict, stream: Path) -> dict | None:
+def instructions(row: dict, arm: str, skill: str | None = None) -> str:
+    """The system prompt the session ran with, rebuilt from the row: the trigger
+    mode decides arm B's first step, and a Causely skill's text follows it."""
+    cluster = row.get("cluster") or "<cluster>"
+    has_skill = bool(arm == "B" and row.get("causely_skill"))
+    text = f"{platform(cluster)}\n{first_step(arm, cluster, row.get('trigger') or 'prompt', skill=has_skill)}"
+    if has_skill and skill:
+        text += "\n\n" + skill
+    return text
+
+
+def build(row: dict, stream: Path, skill: str | None = None) -> dict | None:
     events = []
     for line in stream.read_text().splitlines():
         try:
@@ -200,9 +211,7 @@ def build(row: dict, stream: Path) -> dict | None:
                 "gen_ai.operation.name": "invoke_agent", "gen_ai.provider.name": PROVIDER,
                 "gen_ai.agent.name": f"arm-{arm}", "gen_ai.conversation.id": session,
                 "gen_ai.request.model": model,
-                "gen_ai.system_instructions": [{"type": "text", "content":
-                                                f"{platform(row.get('cluster') or '<cluster>')}\n"
-                                                f"{first_step(arm, row.get('cluster') or '<cluster>')}"}],
+                "gen_ai.system_instructions": [{"type": "text", "content": instructions(row, arm, skill)}],
                 "gen_ai.input.messages": [msg("user", [{"type": "text", "content": row.get("prompt", "")}])],
                 "gen_ai.output.messages": [msg("assistant", [{"type": "text", "content": report}], "stop")]
                 if report else None,
@@ -232,7 +241,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ledgers", nargs="+")
     ap.add_argument("--out", default=str(RUNTIME / "traces"))
+    ap.add_argument("--causely-skill", help="the skill dir the runs used (its text goes into arm B's system "
+                    "instructions for rows that record a causely_skill)")
     args = ap.parse_args()
+    skill = skill_text(args.causely_skill) if args.causely_skill else None
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     n = skipped = 0
@@ -245,7 +257,7 @@ def main() -> None:
             if row.get("error") or not stream or not stream.exists():
                 skipped += 1
                 continue
-            doc = build(row, stream)
+            doc = build(row, stream, skill)
             if doc is None:
                 skipped += 1
                 continue

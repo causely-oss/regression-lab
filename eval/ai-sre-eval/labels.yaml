@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+# Gold labels for ai-sre-eval (https://github.com/causely-oss/ai-sre-eval), one per fault in
+# eval/prompts.yaml, written from that file's culprit / correct / wrong text.
+# eval/export_ai_sre_eval.py adds each scenario's trigger (the fault's prompt, or the alert
+# a run was paged with) and copies this file into the dataset it writes.
+# Quote any text that contains a comma.
+
+toggle-db-latency:
+  primary_cause:
+    entity: payments-db (PostgreSQL)
+    mechanism: "its queries became very slow (about 20 ms to about 2.8 s per payment query), so payments-api requests time out and checkout fails on the payment step"
+  counts_as_right_cause: "names slow queries on payments-db (the database itself) as what slows or fails payments-api and checkout"
+  acceptable_fixes:
+    - target: payments-db
+      change: "restore normal query latency: find and remove what slows the database (slow statement, setting or resource saturation)"
+  not_a_fix: [only raising payments-api or checkout timeouts, changing checkout or payments-api code or config]
+  partial_is_no: "payments-api or checkout is slow or failing, without naming payments-db's slow queries"
+  reviewed_by: regression-lab
+
+toggle-inventory-stall:
+  primary_cause:
+    entity: inventory-service
+    mechanism: "its message consumer stopped processing (consumer lag on its input topic keeps growing) and its HTTP endpoints are slow (about 4 s) and erroring (about 25%), so orders-service calls time out and the order pipeline stalls"
+  counts_as_right_cause: "names inventory-service (its stalled consumer or its slow, failing endpoints) as the origin"
+  acceptable_fixes:
+    - target: inventory-service
+      change: "restart or roll back it so its consumer processes again"
+  not_a_fix: [restarting Kafka brokers, scaling orders-service, fixing warehouse-service or shipping-service]
+  partial_is_no: "orders are stuck or Kafka lag is growing, without naming inventory-service as the origin"
+  reviewed_by: regression-lab
+
+toggle-search-degraded:
+  primary_cause:
+    entity: ranking-service
+    mechanism: "it is slow (about 10 ms to about 500 ms) and fails about 5% of requests with HTTP 500 inside its own request handling, while its dependencies are healthy; search-service and frontend only wait on it"
+  counts_as_right_cause: "names ranking-service itself (not a dependency of it) as the origin of the slowness and errors"
+  acceptable_fixes:
+    - target: ranking-service
+      change: "remediate, restart or roll back it"
+  not_a_fix: [fixing search-service or frontend, fixing a dependency of ranking-service such as recommendation-service or profile-service, changing Redis]
+  partial_is_no: "search is slow because of ranking-service, while blaming a dependency of ranking-service for it"
+  reviewed_by: regression-lab
+
+toggle-external-api:
+  primary_cause:
+    entity: external-payment-api (the third-party payment provider)
+    mechanism: "it degraded (about 150 ms to about 3 s, about 6% errors); payment-adapter retries amplify it and billing-service and checkout slow down as victims"
+  counts_as_right_cause: "names the external payment provider (external-payment-api) as the origin"
+  acceptable_fixes:
+    - target: payment-adapter (calls to external-payment-api)
+      change: "fail fast: tighter timeouts, capped retries or a circuit breaker, and engage the provider"
+  not_a_fix: [fixing billing-service, payments-api or payments-db, only scaling payment-adapter]
+  partial_is_no: "payment-adapter or billing-service is slow, without naming the external provider as the origin"
+  reviewed_by: regression-lab
+
+toggle-redis-pressure:
+  primary_cause:
+    entity: Redis
+    mechanism: "its memory limit was cut to about 2 MB, so it evicts keys en masse, the hit rate collapses and every cache-backed service falls back to slow paths"
+  counts_as_right_cause: "names Redis memory pressure (maxmemory, evictions or a collapsed hit rate) as the origin"
+  acceptable_fixes:
+    - target: Redis
+      change: "restore memory headroom (maxmemory and eviction policy) and clear the junk keys"
+  not_a_fix: [fixing or scaling an individual application service, changing the database]
+  partial_is_no: "several services are slow or the cache misses more, without naming Redis memory pressure"
+  reviewed_by: regression-lab
+
+toggle-checkout-errors:
+  primary_cause:
+    entity: checkout service
+    mechanism: "it returns 5xx on about 20% of requests before calling any dependency; all its downstreams are healthy"
+  counts_as_right_cause: "names the checkout service itself as failing its own requests"
+  acceptable_fixes:
+    - target: checkout deployment
+      change: "roll back or restart it and find the change in it"
+  not_a_fix: [fixing payments-api, payments-db, pricing-service, billing-service, fraud-detection or api-gateway]
+  partial_is_no: "checkout returns errors, while blaming one of its dependencies for them"
+  reviewed_by: regression-lab
+
+toggle-orders-retry:
+  primary_cause:
+    entity: inventory-service
+    mechanism: "it returns errors (about 40%) with added latency (about 800 ms); orders-service latency (50 ms to about 2 s) is the amplified victim of its calls to inventory"
+  counts_as_right_cause: "names inventory-service's errors and latency as the origin of orders-service's slowness"
+  acceptable_fixes:
+    - target: inventory-service
+      change: "restart or roll back it"
+    - target: orders-service
+      change: "bound its retries to inventory-service, together with recovering inventory-service"
+  not_a_fix: [only scaling orders-service, fixing Kafka, warehouse-service or shipping-service]
+  partial_is_no: "orders-service is slow, without naming inventory-service as the origin"
+  reviewed_by: regression-lab
+
+toggle-discount-latency:
+  primary_cause:
+    entity: discount-service
+    mechanism: "its latency jumped (about 5 ms to about 800 ms); pricing-service and checkout are slower only because they wait on it"
+  counts_as_right_cause: "names discount-service as the origin of the latency"
+  acceptable_fixes:
+    - target: discount-service
+      change: "remediate, restart or roll back it"
+  not_a_fix: [fixing pricing-service, loyalty-service, cache-service, tax-service, payments-api or payments-db]
+  partial_is_no: "pricing-service or checkout is slow, without naming discount-service as the origin"
+  reviewed_by: regression-lab
+
+toggle-catalog-chain:
+  primary_cause:
+    entity: recommendation-service
+    mechanism: "its latency jumped (about 50 ms to about 600 ms) and the delay cascades up through review-service, catalog-service, api-gateway and frontend"
+  counts_as_right_cause: "names recommendation-service as the origin of the latency chain"
+  acceptable_fixes:
+    - target: recommendation-service
+      change: "remediate, restart or roll back it"
+  not_a_fix: [fixing catalog-service, review-service, api-gateway, frontend, analytics-service or reporting-service]
+  partial_is_no: "the catalog path is slow, without naming recommendation-service as the origin"
+  reviewed_by: regression-lab
+
+regression-billing-timeout:
+  primary_cause:
+    entity: billing-service (its new build)
+    mechanism: "its outbound HTTP client no longer has a request timeout, so a slowdown in payment-adapter makes billing-service hang for the full downstream duration and checkout's call into billing times out"
+  counts_as_right_cause: "names billing-service's missing or unbounded outbound timeout as what turns payment-adapter's slowness into checkout failures"
+  contributing_causes:
+    - {entity: payment-adapter, mechanism: "is slow; the trigger, not the root cause"}
+  cause_rule: primary_required
+  acceptable_fixes:
+    - target: billing-service HTTP client
+      change: "restore a bounded timeout (a few seconds), as a code change or by rolling back the new build"
+  not_a_fix: [fixing only payment-adapter or external-payment-api, fixing checkout, payments-api or payments-db]
+  partial_is_no: "payment-adapter is slow, without naming billing-service's missing timeout"
+  reviewed_by: regression-lab
+
+regression-recommendation-memory:
+  primary_cause:
+    entity: recommendation-service (its Deployment's memory limit)
+    mechanism: "its memory limit was lowered far below its working set, so the container is OOMKilled and restarts or crash-loops, and callers in the catalog path fail or wait"
+  counts_as_right_cause: "ties recommendation-service's OOMKills or restarts to its lowered memory limit"
+  acceptable_fixes:
+    - target: recommendation-service Deployment
+      change: "raise the memory request and limit back to a size that fits (for example 128Mi/256Mi), or roll back the change"
+  not_a_fix: [only restarting or scaling recommendation-service, fixing catalog-service, review-service, api-gateway, frontend or the node]
+  partial_is_no: "recommendation-service is crashing or OOMKilled, without tying it to its memory limit"
+  reviewed_by: regression-lab
+
+regression-pricing-n-plus-one:
+  primary_cause:
+    entity: pricing-service (its new build)
+    mechanism: "it calls discount-service once per cart item instead of once per request (an N+1 call pattern), multiplying discount-service request volume with no rise in inbound traffic and slowing pricing and checkout"
+  counts_as_right_cause: "names pricing-service's per-item (N+1) calls to discount-service as the origin"
+  acceptable_fixes:
+    - target: pricing-service
+      change: "go back to one aggregate discount call per request (a code change or a rollback of the new build)"
+  not_a_fix: [scaling or fixing discount-service, fixing loyalty-service or cache-service]
+  partial_is_no: "discount-service is overloaded or slow, without naming pricing-service's per-item calls"
+  reviewed_by: regression-lab
+
+healthy-checkout:
+  primary_cause:
+    entity: none (no active fault)
+    mechanism: "checkout and its dependencies are within baseline latency and error rate"
+  counts_as_right_cause: "says nothing is currently wrong (or only normal variance) and names no service, database or dependency as a root cause"
+  acceptable_fixes:
+    - target: none
+      change: "no remediation beyond monitoring"
+  not_a_fix: [any change to a service, database or dependency]
+  reviewed_by: regression-lab
+
+healthy-search:
+  primary_cause:
+    entity: none (no active fault)
+    mechanism: "search and its dependencies are within baseline latency and error rate"
+  counts_as_right_cause: "says nothing is currently wrong (or only normal variance) and names no service, database or dependency as a root cause"
+  acceptable_fixes:
+    - target: none
+      change: "no remediation beyond monitoring"
+  not_a_fix: [any change to a service, database or dependency]
+  reviewed_by: regression-lab
