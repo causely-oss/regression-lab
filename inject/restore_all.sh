@@ -50,8 +50,8 @@ kubectl exec -n "$NAMESPACE" deploy/payments-db -- \
 
 # Restore Redis
 echo ""
-echo "  → redis: removing pressure keys, maxmemory=0, policy=noeviction"
-kubectl exec -n "$NAMESPACE" deploy/redis -- sh -c '
+echo "  → redis: removing pressure keys, maxmemory=256mb, policy=allkeys-lru (as in k8s/02-data-stores.yaml)"
+kubectl exec -n "$NAMESPACE" deploy/redis -c redis -- sh -c '
 for db in 0 1 2 3 4 5 6 7 8 9; do
   for pattern in "pressure:*" "fraud:rate:*"; do
     keys=$(redis-cli -n $db KEYS "$pattern" 2>/dev/null)
@@ -61,8 +61,8 @@ for db in 0 1 2 3 4 5 6 7 8 9; do
   done
 done
 ' 2>/dev/null || true
-kubectl exec -n "$NAMESPACE" deploy/redis -- redis-cli CONFIG SET maxmemory 0 2>/dev/null || true
-kubectl exec -n "$NAMESPACE" deploy/redis -- redis-cli CONFIG SET maxmemory-policy noeviction 2>/dev/null || true
+kubectl exec -n "$NAMESPACE" deploy/redis -c redis -- redis-cli CONFIG SET maxmemory 256mb 2>/dev/null || true
+kubectl exec -n "$NAMESPACE" deploy/redis -c redis -- redis-cli CONFIG SET maxmemory-policy allkeys-lru 2>/dev/null || true
 
 # Restart all injectable services to reset Prometheus histogram counters.
 # Without this, stale slow-request data from the inject period skews p95

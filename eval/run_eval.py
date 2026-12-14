@@ -45,6 +45,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -70,7 +71,8 @@ NAMESPACE = "scenario-01"
 
 # The window arm B is told to read Causely diagnoses in (see first_step("B")).
 CAUSELY_WINDOW_MIN = 60
-LINK_SETTLE_S = 120  # after the first alert links to an issue, give the others this long
+# The limits Redis starts with (k8s/02-data-stores.yaml); every restore puts them back.
+REDIS_CONFIG = {"maxmemory": "268435456", "maxmemory-policy": "allkeys-lru"}
 # The baseline gate ignores diagnoses younger than this. Causely can keep one
 # short "Service Congested" diagnosis hopping between healthy services (each
 # ends after ~2 min as the next starts), so there is always a fresh one; the
@@ -284,6 +286,36 @@ class Env:
                 bad.append(p["metadata"]["name"])
         return (not bad and bool(data.get("items"))), bad
 
+    def churn(self, window_min: float) -> list:
+        """Pods created, or containers restarted, within the last window_min minutes.
+        Arm B looks back that far, and a fresh pod or a restart reads as a cause."""
+        data = json.loads(self.kubectl("get", "pods", "-o", "json") or "{}")
+        cutoff = now() - timedelta(minutes=window_min)
+        ts = lambda v: datetime.fromisoformat(v.replace("Z", "+00:00")) if v else None  # noqa: E731
+        out = []
+        for p in data.get("items", []):
+            name = p["metadata"]["name"]
+            if p["status"].get("phase") == "Succeeded":
+                continue
+            created = ts(p["metadata"].get("creationTimestamp"))
+            if created and created > cutoff:
+                out.append(f"{name} created {created:%H:%MZ}")
+            for c in p["status"].get("containerStatuses") or []:
+                ended = ts(((c.get("lastState") or {}).get("terminated") or {}).get("finishedAt"))
+                if ended and ended > cutoff:
+                    out.append(f"{name}/{c['name']} restarted {ended:%H:%MZ}")
+        return out
+
+    def redis_drift(self) -> list:
+        """Differences between live Redis limits and the ones it starts with."""
+        out = []
+        for key, want in REDIS_CONFIG.items():
+            got = self.kubectl("exec", "deploy/redis", "-c", "redis", "--", "redis-cli", "CONFIG", "GET", key)
+            val = (got.split() or ["", "?"])[-1] if got else "?"
+            if val != want:
+                out.append(f"redis {key}={val} (want {want})")
+        return out
+
     def grafana_alerts(self) -> list:
         """Firing (not silenced) Grafana-managed alerts labelled ab_alert="true",
         oldest first; [] if Grafana cannot be read."""
@@ -324,29 +356,49 @@ class Env:
             pass
         return out
 
-    def wait_clean(self, timeout_s: int, causely_recent=None) -> dict:
+    def wait_clean(self, timeout_s: int, causely_recent=None, checks=None, quiet_s: float = 0) -> dict:
         """Wait for all pods Ready and no firing alert. With causely_recent (a
         callable returning the active Causely diagnoses arm B would count as
-        recent), also wait until it returns none."""
+        recent), also wait until it returns none. `checks` maps a name to a
+        callable returning a list of problems; each must return []. The baseline
+        then has to stay clean for quiet_s seconds in a row."""
         t0 = last_log = time.time()
-        diags: list = []
+        clean_since = None
         while True:
+            why: dict = {}
             ready, bad = self.pods_ready()
-            firing = self.firing() if ready else {}
-            if ready and not firing and causely_recent:
-                diags = causely_recent()
-            if ready and not firing and not diags:
-                return {"clean": True, "waited_s": round(time.time() - t0)}
+            if not ready:
+                why["not_ready"] = bad[:20]
+            else:
+                firing = self.firing()
+                if firing:
+                    why["firing"] = firing
+                elif causely_recent and (diags := causely_recent()):
+                    why["causely_recent"] = diags
+                else:
+                    for name, fn in (checks or {}).items():
+                        try:
+                            got = fn()
+                        except Exception as e:  # noqa: BLE001  (fail closed)
+                            got = [f"check failed: {e}"]
+                        if got:
+                            why[name] = got
+                            break
+            if not why:
+                clean_since = clean_since or time.time()
+                if time.time() - clean_since >= quiet_s:
+                    return {"clean": True, "waited_s": round(time.time() - t0),
+                            "quiet_s": round(time.time() - clean_since)}
+            else:
+                clean_since = None
             if time.time() - t0 > timeout_s:
-                return {"clean": False, "waited_s": round(time.time() - t0),
-                        "not_ready": bad[:20], "firing": firing, "causely_recent": diags}
+                return {"clean": False, "waited_s": round(time.time() - t0), **why}
             if time.time() - last_log >= 120:
                 last_log = time.time()
-                why = (f"not ready: {bad[:5]}" if not ready else f"firing: {firing}" if firing
-                       else "causely: " + "; ".join(f"{d.get('name')} on {d.get('entity')} since {d.get('started_at')}"
-                                                    for d in diags))
-                log(f"   waiting for clean baseline ({round(time.time() - t0)}s) - {why}")
-            time.sleep(30 if diags else 20)
+                log(f"   waiting for clean baseline ({round(time.time() - t0)}s) - "
+                    + (f"quiet for {round(time.time() - clean_since)}s of {round(quiet_s)}s" if not why else
+                       "; ".join(f"{k}: {v}" for k, v in why.items()))[:400])
+            time.sleep(30)
 
     def reset(self) -> None:
         """Reset every runtime toggle on every pod and roll back any regression.
@@ -448,6 +500,18 @@ class Mcp:
         out = [a for a in res.get("alerts") or []
                if ((a.get("entity") or {}).get("labels") or {}).get("causely.ai/cluster") == cluster]
         return sorted(out, key=lambda a: a.get("last_seen_at") or "", reverse=True)
+
+    def version_changes(self, cluster: str) -> list:
+        """Read-only: active VersionChanged symptoms (deploys, image or config
+        changes; Causely keeps one active for about 6h) in the namespace on this
+        cluster. A read error counts as not clean (fail closed)."""
+        # Symptom entities carry no cluster label, so scope by cluster in the query.
+        res = self._causely("get_symptoms", {"symptom_name": "VersionChanged", "namespace_names": [NAMESPACE],
+                                             "cluster_names": [cluster], "active_only": True})
+        if "error" in res:
+            return [f"get_symptoms failed: {res['error'][:200]}"]
+        return [f"{(x.get('entity') or {}).get('name')} since {x.get('started_at')}"
+                for x in res.get("symptoms") or []]
 
     def issue_summary(self, issue_id: str) -> dict:
         """Read-only: name, entity and primary diagnosis of one Causely issue."""
@@ -765,9 +829,9 @@ def linked_alerts(args, env: "Env", mcp: "Mcp", since: datetime) -> tuple[list, 
         unlinked = [(a, r) for a, r in pairs if not (r and r.get("issues"))]
         if linked and first_link is None:
             first_link = time.time()
-        # Go once every firing alert is linked, LINK_SETTLE_S after the first link
-        # (others usually follow within a minute or two), or at the deadline.
-        if firing and not unlinked or (first_link and time.time() - first_link >= LINK_SETTLE_S) \
+        # Go once every firing alert is linked, --link-settle-min after the first link
+        # (victim alerts can link several minutes after the culprit's), or at the deadline.
+        if firing and not unlinked or (first_link and time.time() - first_link >= args.link_settle_min * 60) \
                 or time.time() >= deadline:
             waited = round(args.link_wait_min * 60 - (deadline - time.time()))
             return linked, unlinked, {"firing": len(firing), "linked": len(linked), "link_wait_s": waited}
@@ -796,7 +860,11 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
     gate_min = CAUSELY_WINDOW_MIN - args.start_delay_min
     gate = ((lambda: mcp.causely_recent(gate_min, CAUSELY_GATE_MIN_AGE_MIN))
             if args.causely_gate and gate_min > 0 else None)
-    baseline = env.wait_clean(args.baseline_timeout_min * 60, causely_recent=gate)
+    checks = {"churn": lambda: env.churn(args.churn_window_min), "redis": env.redis_drift}
+    if args.causely_gate:
+        checks["version_changed"] = lambda: mcp.version_changes(args.cluster)
+    baseline = env.wait_clean(args.baseline_timeout_min * 60, causely_recent=gate, checks=checks,
+                              quiet_s=args.quiet_min * 60)
     log(f"   baseline: {baseline}")
     if not baseline["clean"] and not args.allow_dirty_baseline:
         row = {"run_id": run_id, "cluster": args.cluster, "fault": fault["id"], "tier": fault["tier"],
@@ -953,8 +1021,16 @@ def main() -> None:
     ap.add_argument("--grafana-mcp-bin")
     ap.add_argument("--k8s-mcp-bin")
     ap.add_argument("--npx-bin")
-    ap.add_argument("--baseline-timeout-min", type=float, default=60,
-                    help="max wait for a clean baseline (pods Ready, no alert, no recent Causely diagnosis)")
+    ap.add_argument("--baseline-timeout-min", type=float, default=90,
+                    help="max wait for a clean baseline; a fault whose baseline is still dirty is skipped "
+                         "and logged (pods Ready, no alert, no recent Causely diagnosis, no pod churn, Redis "
+                         "at its start-up limits, no active Causely VersionChanged)")
+    ap.add_argument("--quiet-min", type=float, default=10,
+                    help="the baseline must stay clean this long in a row before injecting")
+    ap.add_argument("--churn-window-min", type=float, default=CAUSELY_WINDOW_MIN,
+                    help="no pod may have been created or restarted within this many minutes")
+    ap.add_argument("--shuffle-seed", type=int,
+                    help="shuffle the fault order in each rep (seeded by this value and the rep number)")
     ap.add_argument("--no-causely-gate", dest="causely_gate", action="store_false",
                     help="don't wait for recent Causely diagnoses to clear before injecting")
     ap.add_argument("--ignore-stale-issues", action="store_true",
@@ -969,6 +1045,9 @@ def main() -> None:
     ap.add_argument("--link-wait-min", type=float, default=15,
                     help="with --trigger alerts, after --start-delay-min wait up to this long for Causely to "
                          "link firing alerts to issues; only linked alerts get sessions")
+    ap.add_argument("--link-settle-min", type=float, default=15,
+                    help="with --trigger alerts, after the first alert links, wait at most this long for the "
+                         "rest (victim alerts link later than the culprit's); capped by --link-wait-min")
     ap.add_argument("--max-alerts", type=int, default=10,
                     help="with --trigger alerts, at most this many alerts (oldest first) get sessions")
     ap.add_argument("--allow-dirty-baseline", action="store_true")
@@ -1013,7 +1092,11 @@ def main() -> None:
     mcp = Mcp(args, env)
     try:
         for rep in range(1, args.reps + 1):
-            for f in faults:
+            order = list(faults)
+            if args.shuffle_seed is not None:
+                random.Random(f"{args.shuffle_seed}-{rep}").shuffle(order)
+                log(f"rep {rep} order: {', '.join(f['id'] for f in order)}")
+            for f in order:
                 run_one(f, rep, args, env, mcp, closing, ledger, run_id)
     finally:
         log("final reset")
