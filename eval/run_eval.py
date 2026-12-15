@@ -673,6 +673,13 @@ def skill_text(path: str) -> str:
     return "\n\n".join(out)
 
 
+def system_prompt(arm: str, args) -> str:
+    """The system prompt an arm's session runs with (recorded in each ledger row)."""
+    skill = bool(arm == "B" and args.causely_skill)
+    return (platform(args.cluster, arm) + "\n" + first_step(arm, args.cluster, args.trigger, skill=skill)
+            + ("\n\n" + skill_text(args.causely_skill) if skill else ""))
+
+
 def build_cmd(arm: str, prompt: str, args, mcp: Mcp) -> list[str]:
     cmd = [
         "claude", "--print", "--output-format", "stream-json", "--verbose",
@@ -683,9 +690,7 @@ def build_cmd(arm: str, prompt: str, args, mcp: Mcp) -> list[str]:
         "--tools", "",
         "--disallowedTools", ",".join(DENY_TOOLS),
         "--permission-mode", "bypassPermissions",
-        "--append-system-prompt", platform(args.cluster, arm) + "\n" + first_step(
-            arm, args.cluster, args.trigger, skill=bool(arm == "B" and args.causely_skill))
-        + ("\n\n" + skill_text(args.causely_skill) if arm == "B" and args.causely_skill else ""),
+        "--append-system-prompt", system_prompt(arm, args),
         "--disable-slash-commands",
     ]
     return cmd + ["--", prompt]
@@ -1034,7 +1039,7 @@ def _inject_and_run(fault: dict, rep: int, args, env: Env, mcp: Mcp, prompt: str
             "cluster": args.cluster, "model": args.model, "max_turns": args.max_turns,
             "injected_at": injected_at.isoformat(), "started_at": started_at.isoformat(),
             "minutes_from_injection": minutes, "prompt": t["prompt"],
-            "trigger": args.trigger, "alert": t["alert"],
+            "trigger": args.trigger, "alert": t["alert"], "system_prompt": system_prompt(arm, args),
             "causely_skill": (hashlib.sha256(skill_text(args.causely_skill).encode()).hexdigest()[:12]
                               if arm == "B" and args.causely_skill else None),
             "baseline": baseline, "restore_confirmed": restored,
@@ -1134,7 +1139,7 @@ def main() -> None:
                   f"  inject : {f['inject'].strip()}\n  restore: {f['restore'].strip()}\n"
                   f"  culprit: {f['culprit']}")
         for arm in args.arms:
-            print(f"\nsystem prompt {arm}:\n{platform(args.cluster, arm)}\n{first_step(arm, args.cluster, args.trigger)}")
+            print(f"\nsystem prompt {arm}:\n{system_prompt(arm, args)}")
         return
 
     RESULTS.mkdir(exist_ok=True)
