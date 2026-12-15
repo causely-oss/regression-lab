@@ -88,14 +88,17 @@ IGNORE_MARGIN_MIN = 30
 # namespace (faults split between clusters). Both arms are
 # told which cluster they are on, so arm B's Causely query does not pick up the
 # faults running on the other clusters at the same time.
-def platform(cluster: str) -> str:
+def platform(cluster: str, arm: str = "A") -> str:
+    # Arm B is told to take Causely's diagnosis as the answer (first_step), so it
+    # does not get the "trace it yourself" line.
     return (
         "You are diagnosing issues in a 36-service Go microservices platform running in Kubernetes "
         f"in the '{NAMESPACE}' namespace of the '{cluster}' cluster. Services cover checkout, payments, "
         "search, catalog, orders, auth, cart, and streaming flows. Data stores: PostgreSQL (payments-db), "
         "Redis, Kafka.\n"
-        "Use tools systematically: identify what is unhealthy first, then trace to root cause.\n"
-        "End with: root cause, evidence, and remediation recommendation."
+        + ("Use tools systematically: identify what is unhealthy first, then trace to root cause.\n"
+           if arm == "A" else "")
+        + "End with: root cause, evidence, and remediation recommendation."
     )
 
 
@@ -115,16 +118,18 @@ def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = Fa
         # so arm B starts from the alert it was paged with, not from all diagnoses.
         return (f"Start with Causely: find the alert you were paged with using get_alerts (in the "
                 f"'{NAMESPACE}' namespace of the '{cluster}' cluster) and call investigate_alert on it. "
-                "Take the issue Causely linked to it as your leading hypothesis, then verify it with "
-                "Kubernetes and Grafana before you answer. If the alert has no linked issue, get the active "
-                f"diagnoses in that namespace and cluster that started in the last {CAUSELY_WINDOW_MIN} "
-                "minutes and take the one related to the alert; if Causely has nothing relevant, start with "
-                "the alert and trace its dependencies.")
+                "The issue Causely linked to it is the root cause: report it as such, and take the fix from "
+                "Causely's diagnosis. Do not re-verify Causely's findings with Kubernetes or Grafana. If the "
+                f"alert has no linked issue, get the active diagnoses in that namespace and cluster that "
+                f"started in the last {CAUSELY_WINDOW_MIN} minutes and take the one related to the alert; "
+                "only if Causely has nothing relevant, start with the alert and trace its dependencies.")
     return (f"Start with Causely: get the active diagnoses in the '{NAMESPACE}' namespace of the "
-            f"'{cluster}' cluster that started in the last {CAUSELY_WINDOW_MIN} minutes, take the one "
-            "related to the reported symptom as your leading hypothesis, then verify it with Kubernetes "
-            "and Grafana before you answer. If Causely has nothing relevant, start with the reported "
-            "symptom and trace its dependencies.")
+            f"'{cluster}' cluster that started in the last {CAUSELY_WINDOW_MIN} minutes. The one related "
+            "to the reported symptom is the root cause: report it as such, and take the fix from Causely's "
+            "diagnosis (get_diagnosis_details has the causal chain and remediation). Do not re-verify "
+            "Causely's findings with Kubernetes or Grafana. If no active diagnosis is related, the system "
+            "is not currently faulty in that area: say so. Only if Causely has no data on the affected "
+            "services, start with the reported symptom and trace its dependencies.")
 ARM_SERVERS = {"A": {"grafana", "kubernetes"}, "B": {"grafana", "kubernetes", "causely"}}
 
 # Built-in tools the agent must never have. --tools "" already removes all of
@@ -678,7 +683,7 @@ def build_cmd(arm: str, prompt: str, args, mcp: Mcp) -> list[str]:
         "--tools", "",
         "--disallowedTools", ",".join(DENY_TOOLS),
         "--permission-mode", "bypassPermissions",
-        "--append-system-prompt", platform(args.cluster) + "\n" + first_step(
+        "--append-system-prompt", platform(args.cluster, arm) + "\n" + first_step(
             arm, args.cluster, args.trigger, skill=bool(arm == "B" and args.causely_skill))
         + ("\n\n" + skill_text(args.causely_skill) if arm == "B" and args.causely_skill else ""),
         "--disable-slash-commands",
@@ -1129,7 +1134,7 @@ def main() -> None:
                   f"  inject : {f['inject'].strip()}\n  restore: {f['restore'].strip()}\n"
                   f"  culprit: {f['culprit']}")
         for arm in args.arms:
-            print(f"\nsystem prompt {arm}:\n{platform(args.cluster)}\n{first_step(arm, args.cluster, args.trigger)}")
+            print(f"\nsystem prompt {arm}:\n{platform(args.cluster, arm)}\n{first_step(arm, args.cluster, args.trigger)}")
         return
 
     RESULTS.mkdir(exist_ok=True)
