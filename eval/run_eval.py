@@ -102,6 +102,15 @@ def platform(cluster: str, arm: str = "A") -> str:
     )
 
 
+# Causely can show symptoms (slow paths, a deploy) before it raises a diagnosis,
+# so arm B falls back to them instead of calling the system healthy.
+SYMPTOM_FALLBACK = (
+    "If no active diagnosis is related, get Causely's active symptoms in that namespace and cluster "
+    "(get_symptoms). If some relate to {what}, the likely root cause is the deepest service in the "
+    "call chain whose slowness or errors are not explained by one of its own dependencies: report it, "
+    "with any recent VersionChanged on that service as the likely change. ")
+
+
 def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = False) -> str:
     if arm == "A":
         return "Start with the reported symptom and trace its dependencies."
@@ -121,15 +130,18 @@ def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = Fa
                 "The issue Causely linked to it is the root cause: report it as such, and take the fix from "
                 "Causely's diagnosis. Do not re-verify Causely's findings with Kubernetes or Grafana. If the "
                 f"alert has no linked issue, get the active diagnoses in that namespace and cluster that "
-                f"started in the last {CAUSELY_WINDOW_MIN} minutes and take the one related to the alert; "
-                "only if Causely has nothing relevant, start with the alert and trace its dependencies.")
+                f"started in the last {CAUSELY_WINDOW_MIN} minutes and take the one related to the alert. "
+                + SYMPTOM_FALLBACK.format(what="the alert") +
+                "Only if Causely has nothing relevant, start with the alert and trace its dependencies.")
     return (f"Start with Causely: get the active diagnoses in the '{NAMESPACE}' namespace of the "
             f"'{cluster}' cluster that started in the last {CAUSELY_WINDOW_MIN} minutes. The one related "
             "to the reported symptom is the root cause: report it as such, and take the fix from Causely's "
             "diagnosis (get_diagnosis_details has the causal chain and remediation). Do not re-verify "
-            "Causely's findings with Kubernetes or Grafana. If no active diagnosis is related, the system "
-            "is not currently faulty in that area: say so. Only if Causely has no data on the affected "
-            "services, start with the reported symptom and trace its dependencies.")
+            "Causely's findings with Kubernetes or Grafana. "
+            + SYMPTOM_FALLBACK.format(what="the reported symptom") +
+            "If neither a diagnosis nor a symptom is related, the system is not currently faulty in that "
+            "area: say so. Only if Causely has no data on the affected services, start with the reported "
+            "symptom and trace its dependencies.")
 ARM_SERVERS = {"A": {"grafana", "kubernetes"}, "B": {"grafana", "kubernetes", "causely"}}
 
 # Built-in tools the agent must never have. --tools "" already removes all of

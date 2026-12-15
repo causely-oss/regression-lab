@@ -601,7 +601,7 @@ python eval/report.py eval/results/ledger_<run>.jsonl
 
 `python eval/export_genai_otlp.py <ledger> [<ledger> ...]` turns every agent session of those ledgers into an OTLP/JSON trace in `eval/.runtime/traces/`, following the OpenTelemetry GenAI conventions: an `invoke_agent` root with the task, report, token totals and the grade, and `chat` and `execute_tool` children with real timing from the CLI's event timestamps.
 
-Arm B takes Causely's diagnosis as the root cause: it is told to report the related active diagnosis (or, in alert mode, the issue linked to the alert) and Causely's fix, and not to re-verify them with Kubernetes or Grafana. It falls back to tracing the symptom itself only when Causely has no data on the affected services.
+Arm B takes Causely's diagnosis as the root cause: it is told to report the related active diagnosis (or, in alert mode, the issue linked to the alert) and Causely's fix, and not to re-verify them with Kubernetes or Grafana. If no diagnosis is related, it checks Causely's active symptoms and reports the deepest affected service (with any recent deploy on it) before calling the system healthy. It falls back to tracing the symptom itself only when Causely has no data on the affected services.
 
 Flags: `--model`, `--start-delay-min`, `--max-turns` (same cap for both arms), `--reps`, `--faults`, `--arms`, `--causely-skill`. Arm B authenticates with `CAUSELY_MCP_CLIENT_BASIC` (base64 `client_id:secret`) if set, otherwise through `mcp-remote` with a cached OAuth login.
 
