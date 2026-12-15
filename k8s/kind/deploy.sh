@@ -55,9 +55,16 @@ render 00-namespace.yaml 01-configmaps.yaml 02-data-stores.yaml 03-app.yaml 04-o
 k apply -f kind/otel-collector.yaml >/dev/null
 k -n scenario-01 rollout restart deploy/otel-collector >/dev/null
 k apply -f agent/rbac.yaml >/dev/null
-render 04-loadgen.yaml | k apply -f - >/dev/null
 echo "applied (images $REPO/*:$TAG); waiting for rollouts"
 for d in $(k -n scenario-01 get deploy -o name); do
   k -n scenario-01 rollout status "$d" --timeout=300s >/dev/null || echo "  not ready: $d"
 done
+# Start the load only once every service is Ready. Load sent while pods are
+# still starting gets 502/504s that Causely records as an incident; an agent
+# that searches past diagnoses then reads that start-up burst as a cause.
+render 04-loadgen.yaml | k apply -f - >/dev/null
+for d in $(k -n scenario-01 get deploy -o name | grep load-gen); do
+  k -n scenario-01 rollout status "$d" --timeout=300s >/dev/null || echo "  not ready: $d"
+done
+echo "load generator started"
 k -n scenario-01 get pods --no-headers | awk '{print $3}' | sort | uniq -c
