@@ -368,6 +368,12 @@ func checkoutHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A cart holds 3-8 line items; they are priced together in step 2.
+	cartItems := make([]string, 3+rng.Intn(6))
+	for i := range cartItems {
+		cartItems[i] = fmt.Sprintf("item-%d", i+1)
+	}
+
 	// -- 1. Read cart from Redis --
 	if rdb != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -377,7 +383,7 @@ func checkoutHandler(w http.ResponseWriter, r *http.Request) {
 		if err == redis.Nil || cart == "" {
 			// cart miss -- populate
 			cartData, _ := json.Marshal(map[string]interface{}{
-				"items": []string{"item-1", "item-2"},
+				"items": cartItems,
 				"total": amount,
 			})
 			rdb.SetEx(ctx, cartKey, string(cartData), 300*time.Second)
@@ -399,7 +405,7 @@ func checkoutHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		q := req.URL.Query()
-		q.Set("items", "item-1,item-2")
+		q.Set("items", strings.Join(cartItems, ","))
 		q.Set("user_id", userID)
 		req.URL.RawQuery = q.Encode()
 
