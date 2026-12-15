@@ -39,7 +39,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_eval import ROOT, RUNTIME, first_step, platform, server_of, skill_text, tool_result_text  # noqa: E402
+from run_eval import CAUSELY_WINDOW_MIN, NAMESPACE, ROOT, RUNTIME, first_step, platform, server_of, skill_text, tool_result_text  # noqa: E402
 
 PROVIDER = "anthropic"
 CLIENT, INTERNAL = 3, 1
@@ -96,12 +96,43 @@ def usage_attrs(u: dict) -> dict:
             "gen_ai.usage.cache_creation.input_tokens": u["cw"]}
 
 
+# Arm B's first step before rows recorded their system prompt (runs up to Dec 2026):
+# Causely's diagnosis was a hypothesis to verify, and both arms shared the
+# "trace it yourself" line.
+LEGACY_PLATFORM_LINE = "Use tools systematically: identify what is unhealthy first, then trace to root cause.\n"
+LEGACY_B = {
+    "prompt": ("Start with Causely: get the active diagnoses in the '{ns}' namespace of the '{c}' cluster "
+               "that started in the last {w} minutes, take the one related to the reported symptom as your "
+               "leading hypothesis, then verify it with Kubernetes and Grafana before you answer. If Causely "
+               "has nothing relevant, start with the reported symptom and trace its dependencies."),
+    "alerts": ("You were paged by an alert from the '{ns}' namespace of the '{c}' cluster. Investigate it by "
+               "following the causely-alert-triage skill below. Answer in the sections the user asks for, "
+               "not the skill's output format."),
+    "alerts_noskill": ("Start with Causely: find the alert you were paged with using get_alerts (in the "
+                       "'{ns}' namespace of the '{c}' cluster) and call investigate_alert on it. Take the issue "
+                       "Causely linked to it as your leading hypothesis, then verify it with Kubernetes and "
+                       "Grafana before you answer. If the alert has no linked issue, get the active diagnoses "
+                       "in that namespace and cluster that started in the last {w} minutes and take the one "
+                       "related to the alert; if Causely has nothing relevant, start with the alert and trace "
+                       "its dependencies."),
+}
+
+
 def instructions(row: dict, arm: str, skill: str | None = None) -> str:
-    """The system prompt the session ran with, rebuilt from the row: the trigger
-    mode decides arm B's first step, and a Causely skill's text follows it."""
+    """The system prompt the session ran with: recorded in the row since rows carry
+    it; for older rows, rebuilt with the wording those runs used."""
+    if row.get("system_prompt"):
+        return row["system_prompt"]
     cluster = row.get("cluster") or "<cluster>"
+    trigger = row.get("trigger") or "prompt"
     has_skill = bool(arm == "B" and row.get("causely_skill"))
-    text = f"{platform(cluster)}\n{first_step(arm, cluster, row.get('trigger') or 'prompt', skill=has_skill)}"
+    base = platform(cluster, "A")  # both arms had the arm A preamble then
+    if arm == "B":
+        legacy = LEGACY_B[("alerts" if has_skill else "alerts_noskill") if trigger == "alerts" else "prompt"]
+        step = legacy.format(ns=NAMESPACE, c=cluster, w=CAUSELY_WINDOW_MIN)
+    else:
+        step = first_step(arm, cluster, trigger)
+    text = f"{base}\n{step}"
     if has_skill and skill:
         text += "\n\n" + skill
     return text
