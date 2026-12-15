@@ -107,7 +107,9 @@ def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = Fa
         # alert and its linked issue; this only says where the alert lives.
         return (f"You were paged by an alert from the '{NAMESPACE}' namespace of the '{cluster}' cluster. "
                 "Investigate it by following the causely-alert-triage skill below. Answer in the sections "
-                "the user asks for, not the skill's output format.")
+                "the user asks for, not the skill's output format. This session is read-only: Causely's "
+                "write tools (submit_feedback, generate_ticket) are not available, so skip any step that "
+                "uses them and make your full answer your final message.")
     if trigger == "alerts":
         # Causely ingests the same alerts (eval/alerts routes them to the mediator),
         # so arm B starts from the alert it was paged with, not from all diagnoses.
@@ -285,6 +287,28 @@ class Env:
             if conds.get("Ready") != "True" or p["metadata"].get("deletionTimestamp"):
                 bad.append(p["metadata"]["name"])
         return (not bad and bool(data.get("items"))), bad
+
+    def causely_agent_age_min(self) -> float | None:
+        """Minutes since the oldest pod in the causely namespace started: how long
+        Causely has been watching this cluster."""
+        p = subprocess.run(["kubectl", "--context", self.args.kube_context, "-n", "causely", "get", "pods",
+                            "-o", "jsonpath={.items[*].metadata.creationTimestamp}"],
+                           env=self.env, capture_output=True, text=True, timeout=60)
+        stamps = [datetime.fromisoformat(x.replace("Z", "+00:00")) for x in p.stdout.split()]
+        return (now() - min(stamps)).total_seconds() / 60 if stamps else None
+
+    def wait_warmup(self, warmup_min: float) -> None:
+        """Wait until Causely has watched the cluster for warmup_min minutes, so it
+        has learned normal behaviour before a fault (a fresh cluster has none)."""
+        while True:
+            age = self.causely_agent_age_min()
+            if age is None:
+                log("   warm-up: no Causely pods found; not waiting")
+                return
+            if age >= warmup_min:
+                return
+            log(f"   warm-up: Causely has watched this cluster {age:.0f} of {warmup_min:.0f} min")
+            time.sleep(min(600, (warmup_min - age) * 60 + 5))
 
     def churn(self, window_min: float) -> list:
         """Pods created, or containers restarted, within the last window_min minutes.
@@ -676,8 +700,24 @@ def tool_result_text(block: dict) -> str:
     return json.dumps(c)
 
 
+ANSWER_RE = re.compile(r"root cause", re.I)
+
+
+def full_report(final: str, texts: list[str]) -> str:
+    """The agent's answer. Usually its final message; but if that message holds no
+    answer (e.g. a closing note after a failed tool call), the answer is the last
+    earlier text block that has one, followed by the final note."""
+    if ANSWER_RE.search(final or "") or not texts:
+        return final
+    answer = next((t for t in reversed(texts) if ANSWER_RE.search(t)), None)
+    if not answer or answer == final:
+        return final
+    return answer + ("\n\n" + final if final else "")
+
+
 def parse_stream(path: Path, arm: str) -> dict:
     calls, leaks, init, result = [], {}, {}, {}
+    texts: list[str] = []  # each assistant text block, in order
     for line in path.read_text().splitlines():
         try:
             ev = json.loads(line)
@@ -690,6 +730,8 @@ def parse_stream(path: Path, arm: str) -> dict:
                     "model": ev.get("model"), "cwd": ev.get("cwd")}
         elif t == "assistant":
             for b in ev.get("message", {}).get("content", []):
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                    texts.append(b["text"].strip())
                 if isinstance(b, dict) and b.get("type") == "tool_use":
                     calls.append({"name": b["name"], "server": server_of(b["name"]), "input": b.get("input", {})})
         elif t == "user":
@@ -713,8 +755,10 @@ def parse_stream(path: Path, arm: str) -> dict:
     plugin_names = [p.get("name") if isinstance(p, dict) else str(p) for p in init.get("plugins") or []]
     bad_plugins = [n for n in plugin_names
                    if n not in ALLOWED_PLUGINS]
+    final = result.get("result", "")
     return {
-        "report": result.get("result", ""),
+        "report": full_report(final, texts),
+        "final_message": final,
         "result_subtype": result.get("subtype"),
         "is_error": result.get("is_error"),
         "turns": result.get("num_turns"),
@@ -854,6 +898,8 @@ def run_one(fault: dict, rep: int, args, env: Env, mcp: Mcp, closing: str, ledge
     prompt = f"{fault['prompt'].strip()} {closing}"
     log(f"== {fault['id']} rep {rep}: reset + wait for clean baseline")
     env.reset()
+    if args.warmup_min:
+        env.wait_warmup(args.warmup_min)
     # Arm B is told to read diagnoses that started in the last CAUSELY_WINDOW_MIN
     # minutes, start_delay_min after injection. Anything still active that
     # started inside that window must not predate the injection.
@@ -1025,6 +1071,9 @@ def main() -> None:
                     help="max wait for a clean baseline; a fault whose baseline is still dirty is skipped "
                          "and logged (pods Ready, no alert, no recent Causely diagnosis, no pod churn, Redis "
                          "at its start-up limits, no active Causely VersionChanged)")
+    ap.add_argument("--warmup-min", type=float, default=0,
+                    help="before the baseline check, wait until the Causely agent has run this many minutes "
+                         "on the cluster, so a fresh cluster has history (0 = no wait)")
     ap.add_argument("--quiet-min", type=float, default=10,
                     help="the baseline must stay clean this long in a row before injecting")
     ap.add_argument("--churn-window-min", type=float, default=CAUSELY_WINDOW_MIN,
