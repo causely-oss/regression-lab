@@ -103,12 +103,16 @@ def platform(cluster: str, arm: str = "A") -> str:
 
 
 # Causely can show symptoms (slow paths, a deploy) before it raises a diagnosis,
-# so arm B falls back to them instead of calling the system healthy.
+# so arm B falls back to them instead of calling the system healthy. Only the
+# reported service's own symptoms count: healthy clusters always carry a few
+# routine ones on shared dependencies (Redis cache misses, fragmentation).
 SYMPTOM_FALLBACK = (
     "If no active diagnosis is related, get Causely's active symptoms in that namespace and cluster "
-    "(get_symptoms). If some relate to {what}, the likely root cause is the deepest service in the "
-    "call chain whose slowness or errors are not explained by one of its own dependencies: report it, "
-    "with any recent VersionChanged on that service as the likely change. ")
+    "(get_symptoms). They point to a fault only if the service behind {what}, or a request path "
+    "through it, has its own latency or error symptom; symptoms on its dependencies alone are routine "
+    "background, not a fault. If it does, the likely root cause is the deepest service on that path "
+    "whose slowness or errors are not explained by one of its own dependencies: report it, with any "
+    "recent VersionChanged on that service as the likely change. ")
 
 
 def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = False) -> str:
@@ -139,7 +143,7 @@ def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = Fa
             "diagnosis (get_diagnosis_details has the causal chain and remediation). Do not re-verify "
             "Causely's findings with Kubernetes or Grafana. "
             + SYMPTOM_FALLBACK.format(what="the reported symptom") +
-            "If neither a diagnosis nor a symptom is related, the system is not currently faulty in that "
+            "If neither a diagnosis nor such a symptom is related, the system is not currently faulty in that "
             "area: say so. Only if Causely has no data on the affected services, start with the reported "
             "symptom and trace its dependencies.")
 ARM_SERVERS = {"A": {"grafana", "kubernetes"}, "B": {"grafana", "kubernetes", "causely"}}
