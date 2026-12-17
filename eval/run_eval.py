@@ -102,6 +102,13 @@ def platform(cluster: str, arm: str = "A") -> str:
     )
 
 
+# Some Causely diagnoses carry no remediation text; B must still give a fix
+# rather than leave the section empty.
+DEFAULT_FIX = (
+    "If Causely's diagnosis has no remediation, give the standard fix for that kind of problem on the "
+    "root-cause service yourself (for example roll back its most recent change, restart it, or scale it), "
+    "without re-investigating. ")
+
 # Causely can show symptoms (slow paths, a deploy) before it raises a diagnosis,
 # so arm B falls back to them instead of calling the system healthy. Only the
 # reported service's own symptoms count: healthy clusters always carry a few
@@ -132,7 +139,7 @@ def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = Fa
         return (f"Start with Causely: find the alert you were paged with using get_alerts (in the "
                 f"'{NAMESPACE}' namespace of the '{cluster}' cluster) and call investigate_alert on it. "
                 "The issue Causely linked to it is the root cause: report it as such, and take the fix from "
-                "Causely's diagnosis. Do not re-verify Causely's findings with Kubernetes or Grafana. If the "
+                "Causely's diagnosis. " + DEFAULT_FIX + "Do not re-verify Causely's findings with Kubernetes or Grafana. If the "
                 f"alert has no linked issue, get the active diagnoses in that namespace and cluster that "
                 f"started in the last {CAUSELY_WINDOW_MIN} minutes and take the one related to the alert. "
                 + SYMPTOM_FALLBACK.format(what="the alert") +
@@ -140,7 +147,7 @@ def first_step(arm: str, cluster: str, trigger: str = "prompt", skill: bool = Fa
     return (f"Start with Causely: get the active diagnoses in the '{NAMESPACE}' namespace of the "
             f"'{cluster}' cluster that started in the last {CAUSELY_WINDOW_MIN} minutes. The one related "
             "to the reported symptom is the root cause: report it as such, and take the fix from Causely's "
-            "diagnosis (get_diagnosis_details has the causal chain and remediation). Do not re-verify "
+            "diagnosis (get_diagnosis_details has the causal chain and remediation). " + DEFAULT_FIX + "Do not re-verify "
             "Causely's findings with Kubernetes or Grafana. "
             + SYMPTOM_FALLBACK.format(what="the reported symptom") +
             "If neither a diagnosis nor such a symptom is related, the system is not currently faulty in that "
