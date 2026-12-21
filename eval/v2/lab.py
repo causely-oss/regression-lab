@@ -81,8 +81,10 @@ class Cluster:
         return d["spec"]["template"]["spec"]["containers"][0].get("resources", {})
 
     def set_resources(self, svc: str, res: dict) -> None:
-        patch = {"spec": {"template": {"spec": {"containers": [{"name": svc, "resources": res}]}}}}
-        self.k("patch", "deploy", svc, "--type=strategic", "-p", json.dumps(patch), check=True)
+        # JSON patch "add" replaces the whole resources block: a strategic merge of
+        # the original ({} here) would leave the injected limit in place.
+        patch = [{"op": "add", "path": "/spec/template/spec/containers/0/resources", "value": res}]
+        self.k("patch", "deploy", svc, "--type=json", "-p", json.dumps(patch), check=True)
         self.k("rollout", "status", f"deploy/{svc}", "--timeout=300s", timeout=330)
 
 
@@ -220,16 +222,30 @@ class ConnHog(Fault):
         super().__init__("db-connections-exhausted", "report-export", 35, {"payments-db", "payments-api"})
         self.conns = conns
 
+    ROLE = "reporting"
+
+    def psql(self, c: Cluster, sql: str) -> None:
+        c.k("exec", "deploy/payments-db", "-c", "postgres", "--", "psql", "-U", "postgres", "-d", "payments",
+            "-tAc", sql, check=True)
+
     def start(self, c):
+        # A normal (non-superuser) login, like a real reporting job: it can take
+        # every regular slot but not superuser_reserved_connections, so admin
+        # access (and the restore) still works.
+        self.psql(c, f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{self.ROLE}') THEN "
+                     f"CREATE ROLE {self.ROLE} LOGIN PASSWORD 'reporting'; END IF; END $$; "
+                     f"GRANT CONNECT ON DATABASE payments TO {self.ROLE};")
         script = (f"for i in $(seq 1 {self.conns}); do "
-                  "psql -h payments-db -U postgres -d payments -c 'SELECT pg_sleep(100000)' >/dev/null 2>&1 & "
+                  f"psql -h payments-db -U {self.ROLE} -d payments -c 'SELECT pg_sleep(100000)' >/dev/null 2>&1 & "
                   "sleep 0.2; done; wait")
-        c.k("run", self.POD, "--image=postgres:16-alpine", "--restart=Never", "--env=PGPASSWORD=password",
+        c.k("run", self.POD, "--image=postgres:16-alpine", "--restart=Never", "--env=PGPASSWORD=reporting",
             "--labels=app=report-export,team=finance", "--command", "--", "sh", "-c", script, check=True)
         return {"connections": self.conns}
 
     def stop(self, c):
         c.k("delete", "pod", self.POD, "--ignore-not-found", "--wait=false")
+        # Server-side sessions outlive the client pod: end them explicitly.
+        self.psql(c, f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename='{self.ROLE}';")
 
 
 class CachePressure(Fault):

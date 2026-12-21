@@ -269,6 +269,7 @@ def main() -> None:
     ap.add_argument("--self-test", action="store_true",
                     help="inject and restore every fault once, --self-test-min each, then exit (no agents)")
     ap.add_argument("--self-test-min", type=float, default=1.5)
+    ap.add_argument("--only", help="comma-separated fault ids for --self-test")
     ap.add_argument("--listen", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8787)
     ap.add_argument("--receiver-token-file", required=True)
@@ -307,6 +308,8 @@ def main() -> None:
 
     if args.self_test:
         for f in lab.all_faults():
+            if args.only and f.id not in args.only.split(","):
+                continue
             f.minutes = args.self_test_min
             run.run_fault(f)
             if run.stop.wait(60):
