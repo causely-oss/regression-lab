@@ -295,7 +295,10 @@ def noise_pod_restart(c: Cluster, avoid: set) -> dict | None:
     pods = c.pods(svc) if svc else []
     if not pods:
         return None
-    c.k("delete", "pod", pods[0], "--wait=false")
+    # Crash the process in place (Go dumps its stack and exits on SIGQUIT), so the
+    # container restarts in the same pod, like a real crash. Deleting the pod would
+    # make a new pod, which no restart alert sees.
+    c.k("exec", pods[0], "-c", svc, "--", "kill", "-QUIT", "1")
     return {"kind": "pod-restart", "service": svc, "pod": pods[0]}
 
 

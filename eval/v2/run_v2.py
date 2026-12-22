@@ -131,11 +131,14 @@ class Run:
             def do_POST(self):
                 if self.headers.get("Authorization", "") not in (f"Bearer {run.token}", run.token):
                     self.send_response(401)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 self.send_response(200)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
+                self.wfile.flush()
                 try:
                     p = json.loads(body or b"{}")
                 except json.JSONDecodeError:
