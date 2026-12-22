@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+# Alert rules for the v2 lab (eval/v2): what a typical production team alerts on.
+#
+# Differences from eval/alerts/rules.yaml (the v1 per-fault triggers):
+#   - no per-dependency-edge rules: only the gateway alerts per backend, as an
+#     edge proxy would; internal service-to-service calls are not alerted on
+#   - noise-prone rules a real team keeps (client 4xx, restarts, consumer lag)
+#   - rules Causely has no alert mapping for are kept on purpose: Causely
+#     forwards them as pass-through alerts, like it would in production
+#
+# eval/v2/alerts.py loads these into Grafana and routes them to BOTH the Causely
+# mediator (Causely's alert intake) and the v2 receiver (the baseline bot's trigger).
+folder: {uid: lab-v2-alerts, title: Lab v2 alerts}
+group: lab-v2-alerts
+interval_seconds: 60
+for: 2m
+labels: {lab_v2: "true"}
+
+fragments:
+  up: 'max by (service_name, namespace, pod) (topk by (service_name) (1, up{namespace="scenario-01"}))'
+  server_p95: 'histogram_quantile(0.95, sum by (service_name, le) (rate(http_server_request_duration_seconds_bucket[5m])))'
+  gw_p95: 'histogram_quantile(0.95, sum by (service_name, server_address, le) (rate(http_client_request_duration_seconds_bucket{service_name=~"api-gateway|frontend"}[5m])))'
+
+rules:
+  # Service SLO-style rules (every service).
+  - name: ServiceErrorRateHigh
+    severity: critical
+    summary: '{{ humanizePercentage $values.A.Value }} of requests to {{ $labels.service_name }} return 5xx'
+    expr: '((sum by (service_name) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m])) / sum by (service_name) (rate(http_server_request_duration_seconds_count[5m]))) > 0.02) * on (service_name) group_left (namespace, pod) {up}'
+
+  - name: ServiceLatencyP95High
+    severity: warning
+    summary: 'p95 latency of {{ $labels.service_name }} is {{ printf "%.3f" $values.A.Value }}s, more than 2x its usual p95'
+    expr: '(({server_p95}) > 0.02 and ({server_p95}) > 2 * quantile_over_time(0.5, ({server_p95})[24h:10m])) * on (service_name) group_left (namespace, pod) {up}'
+
+  # Edge proxy: errors and latency per backend, seen from the gateway only.
+  - name: GatewayBackendErrors
+    severity: critical
+    summary: '{{ humanizePercentage $values.A.Value }} of {{ $labels.service_name }} calls to backend {{ $labels.server_address }} return 5xx'
+    expr: '((sum by (service_name, server_address) (rate(http_client_request_duration_seconds_count{service_name=~"api-gateway|frontend", http_response_status_code=~"5.."}[5m])) / sum by (service_name, server_address) (rate(http_client_request_duration_seconds_count{service_name=~"api-gateway|frontend"}[5m]))) > 0.02) * on (service_name) group_left (namespace, pod) {up}'
+
+  - name: GatewayBackendSlow
+    severity: warning
+    summary: 'p95 of {{ $labels.service_name }} calls to backend {{ $labels.server_address }} is {{ printf "%.3f" $values.A.Value }}s, more than 2x usual'
+    expr: '(({gw_p95}) > 0.05 and ({gw_p95}) > 2 * quantile_over_time(0.5, ({gw_p95})[24h:10m])) * on (service_name) group_left (namespace, pod) {up}'
+
+  # Noise-prone rules most teams keep.
+  - name: FrontendClientErrorsHigh
+    severity: warning
+    summary: '{{ humanizePercentage $values.A.Value }} of requests to {{ $labels.service_name }} return 4xx'
+    expr: '((sum by (service_name) (rate(http_server_request_duration_seconds_count{service_name="frontend", http_response_status_code=~"4.."}[5m])) / sum by (service_name) (rate(http_server_request_duration_seconds_count{service_name="frontend"}[5m]))) > 0.05) * on (service_name) group_left (namespace, pod) {up}'
+
+  - name: ServiceProcessRestarted
+    severity: critical
+    summary: '{{ $labels.service_name }} ({{ $labels.pod }}) restarted {{ printf "%.0f" $values.A.Value }} time(s) in the last 15 minutes'
+    expr: 'label_replace(changes(process_start_time_seconds{namespace="scenario-01"}[15m]) > 0, "container", "$1", "k8s_container_name", "(.+)")'
+
+  - name: KafkaConsumerLagHigh
+    severity: warning
+    summary: 'Consumer group {{ $labels.consumergroup }} is {{ printf "%.0f" $values.A.Value }} messages behind on {{ $labels.topic }}'
+    expr: 'sum by (namespace, consumergroup, topic) (kafka_consumergroup_lag{namespace="scenario-01"}) > 500'
+
+  # Data stores.
+  - name: PostgresConnectionsHigh
+    severity: warning
+    summary: 'Postgres {{ $labels.pod }} is using {{ humanizePercentage $values.A.Value }} of max_connections'
+    expr: 'sum by (namespace, pod, service_name) (pg_stat_database_numbackends{namespace="scenario-01"}) / on (namespace, pod, service_name) max by (namespace, pod, service_name) (pg_settings_max_connections{namespace="scenario-01"}) > 0.8'
+
+  - name: PostgresLongRunningQueries
+    severity: warning
+    summary: 'Longest active Postgres transaction in database {{ $labels.datname }} has run {{ printf "%.1f" $values.A.Value }}s'
+    expr: 'max by (namespace, pod, service_name, datname) (pg_stat_activity_max_tx_duration{namespace="scenario-01", state="active"}) > 1'
+
+  - name: RedisMemoryNearLimit
+    severity: warning
+    summary: 'Redis memory use is {{ humanizePercentage $values.A.Value }} of maxmemory'
+    expr: 'redis_memory_used_bytes{namespace="scenario-01"} / (redis_memory_max_bytes{namespace="scenario-01"} > 0) > 0.9'
+
+  - name: RedisCacheMissRatioHigh
+    severity: warning
+    summary: 'Redis keyspace miss ratio is {{ humanizePercentage $values.A.Value }}'
+    expr: '(rate(redis_keyspace_misses_total{namespace="scenario-01"}[5m]) / (rate(redis_keyspace_misses_total{namespace="scenario-01"}[5m]) + rate(redis_keyspace_hits_total{namespace="scenario-01"}[5m]) > 1)) > 0.8'

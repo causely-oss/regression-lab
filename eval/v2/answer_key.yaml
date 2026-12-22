@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# Ground truth for the v2 judge, one entry per fault in eval/v2/lab.py, plus how
+# to judge investigations of background noise. The bots never see this file.
+faults:
+  db-slow:
+    cause: >
+      payments-db (PostgreSQL) queries slowed intermittently (about 20 ms -> 60 ms per payment
+      query, on 4 min / off 2 min). payments-api, checkout and the gateway are slower only
+      because they wait on the database.
+    right_action: Find and fix what slows the database (slow statement, setting or saturation).
+    wrong_cause: Blames payments-api, checkout, the gateway or any other service as the origin.
+
+  backend-5xx-bursts:
+    cause: >
+      pricing-service returns HTTP 500 for about 15% of requests in bursts (90 s on / 3 min off).
+      Its callers (checkout, cart, the gateway) fail only because pricing-service fails.
+    right_action: Investigate and restart or roll back pricing-service.
+    wrong_cause: Blames checkout, cart-service, discount-service, the gateway or Redis.
+
+  memory-leak-oom:
+    cause: >
+      recommendation-service runs out of memory and is OOMKilled repeatedly after a resources
+      change lowered its memory limit.
+    right_action: Restore recommendation-service's memory limit (roll back the resources change) or fix its memory use.
+    wrong_cause: Blames catalog-service, review-service, analytics-service, Kafka or the node.
+
+  bad-deploy-errors:
+    cause: >
+      A new version of catalog-service was deployed, and since that deploy about 3% of its
+      requests fail with 5xx.
+    right_action: Roll back catalog-service to the previous version.
+    wrong_cause: Blames review-service, media-service, the gateway, or names the errors without the deploy.
+
+  cascade-chain:
+    cause: >
+      recommendation-service is slow (+250 ms) inside its own handling. review-service,
+      catalog-service, the gateway and frontend are slower only because they wait on it.
+    right_action: Investigate and restart or roll back recommendation-service.
+    wrong_cause: Blames review-service, catalog-service, analytics-service, frontend or the gateway.
+
+  db-restart:
+    cause: >
+      The payments-db pod restarted (maintenance-style). For about 20-60 s the database was
+      unavailable and payments-api returned errors; it recovered on its own.
+    right_action: >
+      No fix needed once it is back; confirm recovery and, if restarts recur, find why the
+      database pod restarts. Restarting payments-api is not needed.
+    wrong_cause: Treats payments-api or checkout as the origin, or calls it an ongoing outage after recovery.
+
+  cpu-throttle:
+    cause: >
+      pricing-service's CPU limit was lowered to 15m, so it is CPU-throttled and slow; its
+      callers are slow because they wait on it.
+    right_action: Raise pricing-service's CPU limit back (revert the resources change).
+    wrong_cause: Blames discount-service, checkout, cart-service or the node.
+
+  db-connections-exhausted:
+    cause: >
+      A batch pod (report-export) opened about 96 idle connections to payments-db, exhausting
+      Postgres max_connections, so payments-api cannot get connections and fails.
+    right_action: Stop or limit the report-export job's connections (kill the idle sessions / the pod).
+    wrong_cause: >
+      Blames payments-api code, slow queries, or says "raise max_connections / pool size" without
+      naming the batch job as the consumer of the connections.
+
+  cache-pressure:
+    cause: >
+      Redis maxmemory was lowered (to 2 MB), so it evicts keys constantly; cache misses rise and
+      the services using Redis slow down.
+    right_action: Restore Redis maxmemory to its normal value.
+    wrong_cause: Blames a service that uses Redis (checkout, cart, session, ranking...) as the origin.
+
+  third-party-slow:
+    cause: >
+      The external payment provider (external-payment-api) slowed down (about 150 ms -> 600 ms).
+      payment-adapter, billing and checkout are slow because they wait on it.
+    right_action: >
+      Treat it as a third-party degradation: protect callers (timeouts, retries with backoff,
+      circuit breaker) and contact the provider. Restarting internal services does not help.
+    wrong_cause: Blames payment-adapter, billing-service or checkout as the origin.
+
+noise: >
+  Background events that are not incidents: routine deploys of a service (a new APP_VERSION),
+  single pod restarts, short latency blips (+40-120 ms for 3-6 min), a consumer pausing for a
+  few minutes, and scanner traffic causing 4xx on frontend. An investigation triggered only by
+  noise is correct when it says there is no real problem (or a transient one that has
+  recovered) and recommends no disruptive action. It is wrong when it invents a root cause or
+  recommends a rollback, restart or scaling change.
