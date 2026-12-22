@@ -268,6 +268,9 @@ def main() -> None:
     ap.add_argument("--cooldown-min", type=float, default=30, help="minimum quiet gap after each fault")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--no-noise", action="store_true")
+    ap.add_argument("--noise-only", help="comma-separated noise kinds: run only these, for --hours, into an "
+                                         "existing --run-id (no receiver, faults or agents)")
+    ap.add_argument("--once", help="fire one noise event of this kind now and exit (to check its alerts)")
     ap.add_argument("--no-agents", action="store_true", help="log triggers, run no investigations")
     ap.add_argument("--self-test", action="store_true",
                     help="inject and restore every fault once, --self-test-min each, then exit (no agents)")
@@ -289,6 +292,29 @@ def main() -> None:
     ap.add_argument("--npx-bin")
     args = ap.parse_args()
 
+    if args.noise_only or args.once:
+        args.no_agents = True
+        run = Run(args)
+        kinds = [args.once] if args.once else args.noise_only.split(",")
+        unknown = [k for k in kinds if k not in lab.NOISE]
+        if unknown:
+            raise SystemExit(f"unknown noise kinds: {unknown}")
+        if args.once:
+            ev = lab.NOISE[args.once][0](run.cluster, set())
+            run.events.write({"type": "noise", **(ev or {})})
+            v1.log(f"noise: {ev}")
+            return
+        signal.signal(signal.SIGINT, lambda *_: run.stop.set())
+        signal.signal(signal.SIGTERM, lambda *_: run.stop.set())
+        ts = [threading.Thread(target=run.noise_loop, args=(k,), daemon=True) for k in kinds]
+        for t in ts:
+            t.start()
+        v1.log(f"noise only ({', '.join(kinds)}) into {run.dir} for {args.hours:.1f} h")
+        run.stop.wait(args.hours * 3600)
+        run.stop.set()
+        for t in ts:
+            t.join(timeout=1500)
+        return
     if not (args.no_agents or args.self_test):
         v1.preflight_login(args.model)
     run = Run(args)

@@ -38,7 +38,8 @@ def routes_for(spec: dict) -> list[dict]:
          "group_wait": "10s", "group_interval": "1m", "repeat_interval": "1m", "continue": True},
         # The baseline bot: one notification per new alert group, like a pager.
         {"receiver": CONTACTS["receiver"], "object_matchers": match,
-         "group_by": ["alertname", "service_name", "server_address", "consumergroup"],
+         "group_by": ["alertname", "service_name", "server_address", "consumergroup", "node", "daemonset",
+                      "job_name", "exported_pod"],
          "group_wait": "30s", "group_interval": "5m", "repeat_interval": "12h", "continue": False},
     ]
 

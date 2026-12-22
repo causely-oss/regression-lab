@@ -42,9 +42,10 @@ class Cluster:
     def __init__(self, kube_context: str, env: dict):
         self.ctx, self.env = kube_context, env
 
-    def k(self, *a: str, timeout: int = 120, check: bool = False, ns: str | None = NAMESPACE) -> str:
+    def k(self, *a: str, timeout: int = 120, check: bool = False, ns: str | None = NAMESPACE,
+          stdin: str | None = None) -> str:
         cmd = ["kubectl", "--context", self.ctx] + (["-n", ns] if ns else []) + list(a)
-        p = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=timeout, input=stdin)
         if check and p.returncode:
             raise RuntimeError(f"{' '.join(cmd)}: {p.stderr.strip()[:400]}")
         return p.stdout
@@ -337,10 +338,64 @@ def noise_scanner(c: Cluster, avoid: set) -> dict | None:
     return {"kind": "scanner-traffic", "service": "frontend", "seconds": secs}
 
 
+# Infrastructure noise: the platform alerts every cluster fires now and then
+# (needs eval/v2/kube-state-metrics.yaml). Causely maps none of them to a
+# symptom, so World B gets them as pass-through alerts.
+
+def noise_node_flap(c: Cluster, avoid: set) -> dict | None:
+    """A worker node that stops reporting: NotReady, unreachable taints, and the
+    DaemonSets that want a pod on it stay short. Nothing of the app runs there."""
+    node, secs = f"edge-worker-{random.randint(1, 4)}", random.randint(480, 1200)
+    c.k("apply", "-f", "-", ns=None, check=True, stdin=json.dumps({
+        "apiVersion": "v1", "kind": "Node",
+        "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node, "kubernetes.io/os": "linux",
+                                              "node-role.kubernetes.io/worker": ""}}}))
+    try:
+        time.sleep(secs)
+    finally:
+        c.k("delete", "node", node, "--ignore-not-found", "--wait=false", ns=None)
+    return {"kind": "node-flap", "service": node, "seconds": secs}
+
+
+def noise_failed_job(c: Cluster, avoid: set) -> dict | None:
+    """A nightly batch job that fails on its own (bad input file), cleaned up later."""
+    name = f"nightly-reconcile-{int(time.time()) % 100000}"
+    c.k("apply", "-f", "-", check=True, stdin=json.dumps({
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": name, "labels": {"app": "nightly-reconcile", "team": "finance"}},
+        "spec": {"backoffLimit": 0, "ttlSecondsAfterFinished": random.randint(900, 1800),
+                 "template": {"metadata": {"labels": {"app": "nightly-reconcile"}}, "spec": {
+                     "restartPolicy": "Never",
+                     "containers": [{"name": "reconcile", "image": "curlimages/curl:8.11.1", "command": ["sh", "-c",
+                                     "echo 'reading s3://finance-exports/daily.csv'; sleep 20; "
+                                     "echo 'ERROR: daily.csv not found (export not published yet)'; exit 1"]}]}}}}))
+    return {"kind": "failed-job", "service": name}
+
+
+def noise_bad_image(c: Cluster, avoid: set) -> dict | None:
+    """A canary pod someone started with an image tag that was never pushed."""
+    svc = _pick([s for s in PORTS if s != "external-payment-api"], avoid) or "frontend"
+    pod, secs = f"{svc}-canary", random.randint(600, 1200)
+    c.k("run", pod, f"--image=regression-lab/{svc}:canary-missing", "--image-pull-policy=Always",
+        "--restart=Never", f"--labels=app={svc}-canary,track=canary", check=True)
+    try:
+        time.sleep(secs)
+    finally:
+        c.k("delete", "pod", pod, "--ignore-not-found", "--wait=false")
+    return {"kind": "bad-image", "service": svc, "pod": pod, "seconds": secs}
+
+
+INFRA_NOISE = {
+    "node-flap": (noise_node_flap, 240),
+    "failed-job": (noise_failed_job, 300),
+    "bad-image": (noise_bad_image, 360),
+}
+
 NOISE = {  # kind: (function, mean minutes between events)
     "routine-deploy": (noise_deploy, 240),
     "pod-restart": (noise_pod_restart, 180),
     "latency-blip": (noise_latency_blip, 90),
     "consumer-pause": (noise_consumer_pause, 300),
     "scanner-traffic": (noise_scanner, 150),
+    **INFRA_NOISE,
 }
