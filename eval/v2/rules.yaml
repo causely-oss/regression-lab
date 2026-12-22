@@ -80,3 +80,33 @@ rules:
     severity: warning
     summary: 'Redis keyspace miss ratio is {{ humanizePercentage $values.A.Value }}'
     expr: '(rate(redis_keyspace_misses_total{namespace="scenario-01"}[5m]) / (rate(redis_keyspace_misses_total{namespace="scenario-01"}[5m]) + rate(redis_keyspace_hits_total{namespace="scenario-01"}[5m]) > 1)) > 0.8'
+
+  # Platform rules (kube-state-metrics, see eval/v2/kube-state-metrics.yaml), the
+  # alerts every cluster fires now and then. As in a kube-prometheus setup, node
+  # alerts keep the labels of the kube-state-metrics pod that reports them
+  # (namespace, pod, container, job); object alerts carry the object's namespace. Causely has no symptom for them, so
+  # they reach World B as pass-through alerts.
+  - name: KubeNodeNotReady
+    severity: warning
+    summary: 'Node {{ $labels.node }} has been unready for more than 2 minutes'
+    expr: 'label_replace(kube_node_status_condition{condition="Ready", status=~"false|unknown"}, "container", "kube-state-metrics", "", "") == 1'
+
+  - name: KubeNodeUnreachable
+    severity: warning
+    summary: 'Node {{ $labels.node }} is unreachable and some workloads may be rescheduled'
+    expr: 'label_replace(kube_node_spec_taint{key="node.kubernetes.io/unreachable", effect="NoSchedule"}, "container", "kube-state-metrics", "", "") == 1'
+
+  - name: KubeDaemonSetRolloutStuck
+    severity: warning
+    summary: 'DaemonSet {{ $labels.namespace }}/{{ $labels.daemonset }} has {{ printf "%.0f" $values.A.Value }} scheduled pod(s) that are not ready'
+    expr: 'max without (exported_namespace) (label_replace(max by (exported_namespace, daemonset) (kube_daemonset_status_desired_number_scheduled - kube_daemonset_status_number_ready), "namespace", "$1", "exported_namespace", "(.*)")) > 0'
+
+  - name: KubeJobFailed
+    severity: warning
+    summary: 'Job {{ $labels.namespace }}/{{ $labels.job_name }} failed to complete'
+    expr: 'max without (exported_namespace) (label_replace(max by (exported_namespace, job_name) (kube_job_status_failed), "namespace", "$1", "exported_namespace", "(.*)")) > 0'
+
+  - name: KubeContainerWaiting
+    severity: warning
+    summary: 'Pod {{ $labels.namespace }}/{{ $labels.pod }} container {{ $labels.container }} has been waiting ({{ $labels.reason }}) for more than 2 minutes'
+    expr: 'max without (exported_namespace, exported_pod) (label_replace(label_replace(max by (exported_namespace, exported_pod, container, reason) (kube_pod_container_status_waiting_reason{reason!="ContainerCreating"}), "namespace", "$1", "exported_namespace", "(.*)"), "pod", "$1", "exported_pod", "(.*)")) > 0'

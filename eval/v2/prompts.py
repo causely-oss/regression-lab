@@ -112,21 +112,27 @@ def causely_message(p: dict, cluster: str) -> str:
         if summ:
             lines.append(f"• Summary: {summ}")
         return "\n".join(lines)
-    # pass-through alert
-    name = p.get("alertName") or p.get("name") or "alert"
-    al = p.get("alertLabels") or p.get("labels") or {}
-    lines = [f"Detected: {name}  {al.get('pod') or al.get('service_name') or ''}".rstrip(),
-             f"• Severity: {p.get('severity') or al.get('severity', '')}",
-             f"• Source: {p.get('source', 'prometheus')}",
-             f"• Cluster: {al.get('k8s.cluster.name') or al.get('cluster') or cluster}",
-             f"• Namespace: {al.get('namespace') or al.get('k8s.namespace.name', '')}"]
+    # pass-through alert: the original alert travels in p["alert"]
+    a = p.get("alert") or {}
+    al = {**(p.get("alertLabels") or {}), **(a.get("labels") or {})} or (p.get("labels") or {})
+    al = {k: v for k, v in al.items()
+          if not k.startswith(("causely.ai/", "causely_")) and k not in ("grafana_folder", "lab_v2")}
+    name = a.get("alertName") or p.get("alertName") or p.get("name") or "alert"
+    summary = (a.get("annotations") or {}).get("summary") or (p.get("description") or {}).get("summary")
+    lines = [f"Detected: {name}  {al.get('pod') or al.get('service_name') or ''}".rstrip()]
+    if summary:
+        lines.append(f"• Summary: {summary}")
+    lines += [f"• Severity: {p.get('severity') or al.get('severity', '')}",
+              f"• Source: {a.get('source') or p.get('source', 'prometheus')}",
+              f"• Cluster: {al.get('cluster') or labels.get('k8s.cluster.name') or cluster}",
+              f"• Namespace: {al.get('namespace') or labels.get('causely.ai/namespace') or labels.get('k8s.namespace.name', '')}"]
     if ent.get("name"):
-        lines += [f"• Entity: {ent.get('name')}", f"• Entity type: {ent.get('type', '')}",
-                  "• Status: Forwarded as received. Create a dynamic diagnosis so Causely can reason about this alert."]
-    else:
-        lines.append("• Status: Forwarded as received. Add labels to the alert so Causely can map it to the right entity.")
+        lines += [f"• Entity: {ent.get('name')}", f"• Entity type: {ent.get('type', '')}"]
+    hint = a.get("mappingHint") or ("Causely found the entity but has no symptom for this alert."
+                                    if ent.get("name") else "Add labels to the alert so Causely can map it.")
+    lines.append(f"• Status: Forwarded as received. {hint}")
     lines.append(f"• Detected At: {p.get('timestamp', '')}")
-    lines.append("Labels: " + ", ".join(f"{k}={v}" for k, v in sorted(al.items()) if not k.startswith("causely.ai/")))
+    lines.append("Labels: " + ", ".join(f"{k}={v}" for k, v in sorted(al.items())))
     return "\n".join(lines)
 
 
