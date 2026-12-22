@@ -64,8 +64,20 @@ def load(path: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text().splitlines() if x.strip()] if path.exists() else []
 
 
+# Platform alerts come from infrastructure noise (node flaps, failed jobs, bad
+# image tags), never from a fault, even when one is active at the same time.
+PLATFORM_ALERTS = ("KubeNodeNotReady", "KubeNodeUnreachable", "KubeDaemonSetRolloutStuck", "KubeJobFailed",
+                   "KubeContainerWaiting")
+
+
 def attribute(inv: dict, faults: list[dict], noise: list[dict], grace: timedelta) -> dict:
     t = ts(inv["received_at"])
+    for n in noise:  # --once rows are written when the event ends
+        n.setdefault("started_at", n["at"])
+        n.setdefault("ended_at", n["at"])
+    if any(a in (inv.get("message") or "") for a in PLATFORM_ALERTS):
+        near = [n for n in noise if ts(n["started_at"]) - timedelta(minutes=5) <= t <= ts(n["ended_at"]) + grace]
+        return {"problem": "noise", "noise": near}
     for f in faults:
         if ts(f["started_at"]) <= t <= ts(f["ended_at"]) + grace:
             return {"problem": f"fault:{f['id']}@{f['started_at']}", "fault": f}

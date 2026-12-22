@@ -300,8 +300,9 @@ def main() -> None:
         if unknown:
             raise SystemExit(f"unknown noise kinds: {unknown}")
         if args.once:
+            start = iso()
             ev = lab.NOISE[args.once][0](run.cluster, set())
-            run.events.write({"type": "noise", **(ev or {})})
+            run.events.write({"type": "noise", "started_at": start, "ended_at": iso(), **(ev or {})})
             v1.log(f"noise: {ev}")
             return
         signal.signal(signal.SIGINT, lambda *_: run.stop.set())
