@@ -82,17 +82,19 @@ rules:
     expr: '(rate(redis_keyspace_misses_total{namespace="scenario-01"}[5m]) / (rate(redis_keyspace_misses_total{namespace="scenario-01"}[5m]) + rate(redis_keyspace_hits_total{namespace="scenario-01"}[5m]) > 1)) > 0.8'
 
   # Platform rules (kube-state-metrics, see eval/v2/kube-state-metrics.yaml), the
-  # alerts every cluster fires now and then. Causely has no symptom for them, so
+  # alerts every cluster fires now and then. As in a kube-prometheus setup, node
+  # alerts keep the labels of the kube-state-metrics pod that reports them
+  # (namespace, pod, container, job); object alerts carry the object's namespace. Causely has no symptom for them, so
   # they reach World B as pass-through alerts.
   - name: KubeNodeNotReady
     severity: warning
     summary: 'Node {{ $labels.node }} has been unready for more than 2 minutes'
-    expr: 'max by (node) (kube_node_status_condition{condition="Ready", status=~"false|unknown"}) == 1'
+    expr: 'label_replace(kube_node_status_condition{condition="Ready", status=~"false|unknown"}, "container", "kube-state-metrics", "", "") == 1'
 
   - name: KubeNodeUnreachable
     severity: warning
     summary: 'Node {{ $labels.node }} is unreachable and some workloads may be rescheduled'
-    expr: 'max by (node) (kube_node_spec_taint{key="node.kubernetes.io/unreachable", effect="NoSchedule"}) == 1'
+    expr: 'label_replace(kube_node_spec_taint{key="node.kubernetes.io/unreachable", effect="NoSchedule"}, "container", "kube-state-metrics", "", "") == 1'
 
   - name: KubeDaemonSetRolloutStuck
     severity: warning
