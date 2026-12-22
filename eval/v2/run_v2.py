@@ -216,7 +216,8 @@ class Run:
         faults = lab.all_faults()
         rng = random.Random(self.args.seed)
         rng.shuffle(faults)
-        faults = faults[: self.args.faults]
+        skip = set((self.args.skip_faults or "").split(","))
+        faults = [f for f in faults if f.id not in skip][: self.args.faults]
         slot = self.args.hours * 3600 / max(1, len(faults))
         t0 = time.time()
         for i, f in enumerate(faults):
@@ -268,6 +269,7 @@ def main() -> None:
     ap.add_argument("--cooldown-min", type=float, default=30, help="minimum quiet gap after each fault")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--no-noise", action="store_true")
+    ap.add_argument("--skip-faults", help="comma-separated fault ids already run (when restarting a pilot)")
     ap.add_argument("--noise-only", help="comma-separated noise kinds: run only these, for --hours, into an "
                                          "existing --run-id (no receiver, faults or agents)")
     ap.add_argument("--once", help="fire one noise event of this kind now and exit (to check its alerts)")
